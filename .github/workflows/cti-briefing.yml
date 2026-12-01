@@ -14,34 +14,37 @@
 name: CTI Tehdit Brifingi
 
 on:
-  schedule:
-    # Birincil slot: 08:15 Istanbul. 2026-08-29: bilerek Gemini kota
-    # sifirlamasindan (Pasifik gece yarisi = kisin 11:00, yazin 10:00
-    # Istanbul) ONCEYE cekildi -- GitHub'in schedule gecikmesini (asagida)
-    # telafi etmek icin. Billing KAPALI, 20 RPD/gun limiti hala gecerli;
-    # kisin bu slot nadiren onceki gunun (agir manuel test gunlerinde
-    # tukenmis) kotasina denk gelebilir. Bu kabul edilebilir cunku:
-    #   1) ANALYSIS_MODELS'deki 5 modelin HER BIRININ AYRI kotasi var,
-    #   2) asagidaki YEDEK slot (15:00) sifirlamadan HER ZAMAN sonradir,
-    #      yani birincisi kota yuzunden hic mail atamasa bile ikincisi
-    #      calisir. Detay: [[cti-news-feed-automation]] hafiza notu.
-    - cron: '15 8 * * *'
-      timezone: "Europe/Istanbul"
-    # YEDEK slot (15:00 Istanbul, kota sifirlamasindan HER ZAMAN sonra).
-    # 2026-08-28: GitHub Actions'in schedule tetikleyicisi bu repoda ilk
-    # gunden beri gecikiyor (once ~35-50 dk, sonra 11-12 saate cikti) ve
-    # bir gun HIC tetiklenmedi. Bu, GitHub'in kendi actions/runner#4468
-    # numarali, halen ACIK ve cozulmemis platform hatasiyla birebir
-    # ortusuyor ("continuously increasing drift in scheduled workflow")
-    # -- bizim kodumuzda/config'imizde bir hata degil, timezone anahtarini
-    # kaldirmak da cozmuyor (referans vakada duz UTC cron'da da ayni sorun
-    # var). Cozum: TEK bir cron slotuna guvenmek yerine, ayni gun icinde
-    # BAGIMSIZ ikinci bir slot daha tanimliyoruz. Asagidaki "Bugun zaten
-    # gonderildi mi kontrol et" adimi, birincisi zaten basariyla gitmisse
-    # bunun mail atmasini engeller -- iki slotun AYNI ANDA gecikme/dusme
-    # ihtimali tek slottan cok daha dusuk.
-    - cron: '00 15 * * *'
-      timezone: "Europe/Istanbul"
+  # 2026-12-01: schedule GECICI OLARAK KAPATILDI. Workflow artik disaridan
+  # GitHub API (workflow_dispatch) cagrisiyla tetikleniyor. Tekrar acmak
+  # icin asagidaki satirlarin basindaki "#" isaretini kaldirin.
+  #schedule:
+  #  # Birincil slot: 08:15 Istanbul. 2026-08-29: bilerek Gemini kota
+  #  # sifirlamasindan (Pasifik gece yarisi = kisin 11:00, yazin 10:00
+  #  # Istanbul) ONCEYE cekildi -- GitHub'in schedule gecikmesini (asagida)
+  #  # telafi etmek icin. Billing KAPALI, 20 RPD/gun limiti hala gecerli;
+  #  # kisin bu slot nadiren onceki gunun (agir manuel test gunlerinde
+  #  # tukenmis) kotasina denk gelebilir. Bu kabul edilebilir cunku:
+  #  #   1) ANALYSIS_MODELS'deki 5 modelin HER BIRININ AYRI kotasi var,
+  #  #   2) asagidaki YEDEK slot (15:00) sifirlamadan HER ZAMAN sonradir,
+  #  #      yani birincisi kota yuzunden hic mail atamasa bile ikincisi
+  #  #      calisir. Detay: [[cti-news-feed-automation]] hafiza notu.
+  #  - cron: '15 8 * * *'
+  #    timezone: "Europe/Istanbul"
+  #  # YEDEK slot (15:00 Istanbul, kota sifirlamasindan HER ZAMAN sonra).
+  #  # 2026-08-28: GitHub Actions'in schedule tetikleyicisi bu repoda ilk
+  #  # gunden beri gecikiyor (once ~35-50 dk, sonra 11-12 saate cikti) ve
+  #  # bir gun HIC tetiklenmedi. Bu, GitHub'in kendi actions/runner#4468
+  #  # numarali, halen ACIK ve cozulmemis platform hatasiyla birebir
+  #  # ortusuyor ("continuously increasing drift in scheduled workflow")
+  #  # -- bizim kodumuzda/config'imizde bir hata degil, timezone anahtarini
+  #  # kaldirmak da cozmuyor (referans vakada duz UTC cron'da da ayni sorun
+  #  # var). Cozum: TEK bir cron slotuna guvenmek yerine, ayni gun icinde
+  #  # BAGIMSIZ ikinci bir slot daha tanimliyoruz. Asagidaki "Bugun zaten
+  #  # gonderildi mi kontrol et" adimi, birincisi zaten basariyla gitmisse
+  #  # bunun mail atmasini engeller -- iki slotun AYNI ANDA gecikme/dusme
+  #  # ihtimali tek slottan cok daha dusuk.
+  #  - cron: '00 15 * * *'
+  #    timezone: "Europe/Istanbul"
   # Actions sekmesinden "Run workflow" butonu ile elle de calistirilabilir
   workflow_dispatch:
     inputs:
