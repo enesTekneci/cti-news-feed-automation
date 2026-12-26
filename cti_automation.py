@@ -537,8 +537,9 @@ VENDOR_ALIASES = _load_json_env("VENDOR_ALIASES_JSON", "vendor alias eşleştirm
 #       ayıklamaya gerek yok.
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-# Beyaz/açık zeminde metin olarak da okunur tonlar (kontrast >= 4.5:1)
-SEVERITE_RENK = {"YÜKSEK": "#b42318", "ORTA": "#a84300", "DÜŞÜK": "#067647"}
+# Önem etiketlerinin (zemin, yazı) renkleri; kontrast >= 4.5:1
+ACIL_RENK = ("#b3141d", "#ffffff")
+SEVERITE_RENK = {"YÜKSEK": ("#fbe3e1", "#9c1a14"), "ORTA": ("#fdebd3", "#8a3d00"), "DÜŞÜK": ("#dcf1e6", "#05603a")}
 CVSS_KRITIK = 9.0  # CVSS "Critical" aralığının resmi alt sınırı
 
 # Gemini structured-output şeması. response_schema ile birlikte verildiğinde
@@ -1949,6 +1950,9 @@ def analyze_articles(articles: list[dict], bodies: dict[str, str],
 # template-engine'e (Jinja2 vb.) geçiş yeni bir bağımlılık ekler (projenin
 # "yeni bağımlılık yok" ilkesine aykırı) ve fayda/risk oranı düşük —
 # gelecekte ele alınabilecek bir iyileştirme notu olarak burada bırakıldı.
+# Haber başına tekrarlanan stiller <style> içinde: Gmail ~102 KB'tan uzun maili keser.
+# <style> desteklemeyen istemcide de okunsun diye zemin ve yazı renkleri satır içinde
+# kalır, boşlukları cellpadding verir.
 EMAIL_TEMPLATE = """\
 <!DOCTYPE html>
 <html lang="tr">
@@ -1957,19 +1961,41 @@ EMAIL_TEMPLATE = """\
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="light">
 <title>CTI Günlük Tehdit Brifingi</title>
+<style>
+a{color:#1d4ed8}
+.z{margin:0 0 36px;font-size:13px}
+.z td{border-top:1px solid #dde1ea;padding:11px 12px 11px 14px;color:#565d73}
+.z .o{border-top-color:#ffffff;padding:0}
+.z .o a{display:block;padding:14px 4px;font-weight:bold;text-decoration:none;white-space:nowrap}
+.z .u{padding:11px 14px 11px 4px}
+.z b{font-size:15px}
+.z b a{text-decoration:none}
+.k{margin:0 0 36px}
+.e{padding:9px 24px;font-size:13px;font-weight:bold}
+.b{padding:0}
+.b h3{margin:0;padding:22px 24px 6px;font-size:22px;line-height:1.3;letter-spacing:-0.2px}
+.b img{display:block;width:100%;height:auto}
+.g{padding:22px 24px 26px}
+.g p{margin:0 0 18px;font-size:15px}
+.g .a{padding:14px 16px;background:#e9edf7}
+.s{margin:0 0 22px}
+.s td{padding:9px 0;border-top:1px solid #dde1ea}
+.s .l{color:#565d73}
+.h{display:inline-block;padding:12px 20px;text-decoration:none;font-weight:bold}
+</style>
 </head>
-<body style="margin:0;padding:0;background:#eef1f5;">
+<body style="margin:0;padding:0;background:#dfe3ec;">
 <div style="display:none;max-height:0;overflow:hidden;">{preheader}</div>
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#eef1f5;"><tr><td align="center" style="padding:16px 8px;">
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:700px;background:#ffffff;font-family:Arial,sans-serif;font-size:14px;line-height:1.5;color:#1f2937;">
-<tr><td style="background:#14213d;padding:22px 24px;">
-  <h1 style="margin:0;color:#ffffff;font-size:22px;line-height:1.3;">🛡️ CTI Günlük Tehdit Brifingi</h1>
-  <p style="margin:4px 0 0;color:#c7d0e0;font-size:13px;">{date}</p>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" bgcolor="#dfe3ec"><tr><td align="center" style="padding:0 10px 32px;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:640px;font-family:'Segoe UI',Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5;color:#1b2033;">
+<tr><td style="padding:30px 0 20px;">
+  <h1 style="margin:0;font-size:28px;line-height:1.2;letter-spacing:-0.5px;color:#0f1224;">🛡️ CTI Günlük Tehdit Brifingi</h1>
+  <p style="margin:4px 0 0;color:#4a5168;">{date}</p>
 </td></tr>
-<tr><td style="padding:24px;">
+<tr><td>
 {content}
 </td></tr>
-<tr><td style="background:#eef1f5;padding:16px 24px;text-align:center;font-size:12px;color:#566070;">
+<tr><td style="padding:24px 0 0;font-size:12px;color:#4a5168;">
   Bu rapor CTI News Feed Automation tarafından otomatik olarak oluşturulmuştur.<br>
   CVSS puanları CVE.org kayıtlarından alınır.
 </td></tr>
@@ -1980,24 +2006,25 @@ EMAIL_TEMPLATE = """\
 
 # Eşleşen makale yokken gönderilen "temiz" e-posta içeriği
 NO_THREATS_CONTENT = """\
-<div style="padding:24px 0;text-align:center;">
-  <h2 style="margin:0 0 8px;color:#067647;font-size:20px;">✅ Eşleşen tehdit yok</h2>
+<div style="padding:32px 24px;text-align:center;background:#ffffff;">
+  <h2 style="margin:0 0 8px;color:#05603a;font-size:20px;">✅ Eşleşen tehdit yok</h2>
   <p style="margin:0;">Son 24 saatteki haberlerde envanterinizdeki ürünlerle eşleşen bir tehdit veya güvenlik açığı bulunamadı.</p>
 </div>"""
 
 # Taşma tablosu — MAX_GEMINI_ARTICLES üzerindeki eşleşmeler için (Gemini analizi yok, sadece liste)
 OVERFLOW_HEADER = """\
-<h2 style="margin:32px 0 4px;font-size:18px;">📋 Ek eşleşen haberler ({count})</h2>
-<p style="margin:0 0 12px;color:#566070;font-size:13px;">Envanterinizle eşleşti ancak ayrıntılı analiz edilmedi. Gerekirse elle inceleyin.</p>
-<table width="100%" cellpadding="8" cellspacing="0" style="border-collapse:collapse;font-size:13px;">
-<tr style="background:#eef1f5;"><th align="left">Haber</th><th align="left">Ürün</th></tr>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" bgcolor="#ffffff"><tr><td style="padding:22px 24px;">
+<h2 style="margin:0 0 4px;font-size:18px;">📋 Ek eşleşen haberler ({count})</h2>
+<p style="margin:0 0 14px;color:#565d73;">Envanterinizle eşleşti ancak ayrıntılı analiz edilmedi. Gerekirse elle inceleyin.</p>
+<table width="100%" cellpadding="0" cellspacing="0" style="font-size:13px;">
+<tr style="color:#565d73;"><th align="left" style="padding:0 0 8px;font-weight:normal;">Haber</th><th align="left" style="padding:0 0 8px;font-weight:normal;">Ürün</th></tr>
 """
 
 OVERFLOW_ROW = """\
-<tr><td style="border-bottom:1px solid #e3e7ed;"><a name="{capa}"></a><a href="{link}" style="color:#1d4ed8;">{title}</a>{cve}</td><td style="border-bottom:1px solid #e3e7ed;">{product}</td></tr>
+<tr valign="top"><td style="padding:10px 12px 10px 0;border-top:1px solid #dde1ea;"><a name="{capa}"></a><a href="{link}" style="color:#1d4ed8;">{title}</a>{cve}</td><td style="padding:10px 0;border-top:1px solid #dde1ea;">{product}</td></tr>
 """
 
-OVERFLOW_FOOTER = "</table>"
+OVERFLOW_FOOTER = "</table></td></tr></table>"
 
 
 def _vurgula_olay_tarihi(ozet: str, olay_tarihi: str) -> str:
@@ -2157,28 +2184,31 @@ def _cve_metni(cveler: list[str], puanlar: dict[str, float], sinir: int | None =
     for c in sirali[:sinir]:
         metin = html.escape(c)
         if sinir is None:
-            metin = f'<a href="https://www.cve.org/CVERecord?id={metin}" style="color:#1d4ed8;">{metin}</a>'
+            metin = f'<a href="https://www.cve.org/CVERecord?id={metin}">{metin}</a>'
         parcalar.append(metin + (f" ({puanlar[c]:.1f})" if c in puanlar else ""))
     kalan = len(cveler) - len(parcalar)
     return ", ".join(parcalar) + (f" ve {kalan} tane daha" if kalan else "")
 
 
+def _satir(ad: str, deger: str) -> str:
+    """Haber kartındaki bir bilgi satırı: solda etiket, sağda değer."""
+    return f'<tr valign="top"><td class="l" width="158">{ad}:</td><td>{deger}</td></tr>'
+
+
 def _cve_satiri(cveler: list[str] | None, puanlar: dict[str, float] | None = None) -> str:
     """Brifing bloğunun "CVE (CVSS):" satırı — CVE yoksa BOŞ string."""
-    if not cveler:
-        return ""
-    return f'\n  <p style="margin:0 0 6px;"><strong>🔖 CVE (CVSS):</strong> {_cve_metni(cveler, puanlar or {})}</p>'
+    return _satir("🔖 CVE (CVSS)", _cve_metni(cveler, puanlar or {})) if cveler else ""
 
 
-def _onem(analiz: dict | None, cveler: list[str], puanlar: dict[str, float]) -> tuple[str, str]:
-    """Tablodaki (önem, renk): acil CVE > analizin severitesi > CVSS aralığı."""
+def _onem(analiz: dict | None, cveler: list[str], puanlar: dict[str, float]) -> tuple[str, tuple[str, str]]:
+    """Tablodaki (önem, (zemin, yazı)): acil CVE > analizin severitesi > CVSS aralığı."""
     if kritik_cveler(cveler, puanlar):
-        return "⚠️ Acil", SEVERITE_RENK["YÜKSEK"]
+        return "⚠️ Acil", ACIL_RENK
     puan = max((puanlar[c] for c in cveler if c in puanlar), default=None)
     if analiz:
         severite = analiz.get("severite", "DÜŞÜK")
     elif puan is None:
-        return "Puan yok", "#566070"
+        return "Puan yok", ("#eceef3", "#565d73")
     else:
         severite = "YÜKSEK" if puan >= 7 else "ORTA" if puan >= 4 else "DÜŞÜK"
     return html.escape(severite.capitalize()), SEVERITE_RENK.get(severite, SEVERITE_RENK["DÜŞÜK"])
@@ -2186,7 +2216,7 @@ def _onem(analiz: dict | None, cveler: list[str], puanlar: dict[str, float]) -> 
 
 def build_tablo_html(haberler: list[tuple[dict, dict | None]], cve_listesi: dict[str, list[str]],
                      puanlar: dict[str, float]) -> str:
-    """En üstteki özet: haber başına ürün, zafiyet ve önem; tıklanınca habere iner.
+    """En üstteki özet: haber başına önem, zafiyet ve ürün; tıklanınca habere iner.
 
     `haberler`: (makale, analiz) çiftleri; analiz edilemeyen haberde analiz None.
     """
@@ -2198,23 +2228,24 @@ def build_tablo_html(haberler: list[tuple[dict, dict | None]], cve_listesi: dict
 
     satirlar = []
     for article, analiz in sorted(haberler, key=lambda h: not kritik_cveler(cveleri(h[0]), puanlar)):
-        onem, renk = _onem(analiz, cveleri(article), puanlar)
+        onem, (zemin, yazi) = _onem(analiz, cveleri(article), puanlar)
         baslik = html.escape(str((analiz or {}).get("baslik") or article.get("title") or "Başlıksız"))
         cve = _cve_metni(cveleri(article), puanlar, MAX_CVE_IN_TABLE)
         bag = f'<a href="#{_capa(article)}" style="color:'
-        td = '<td style="border-bottom:1px solid #e3e7ed;'
         satirlar.append(
-            f'<tr valign="top">{td}">{bag}#1f2937;">{html.escape(article.get("matched_product", "—"))}</a></td>'
-            f'{td}">{bag}#1d4ed8;">{baslik}</a>{f"<br>{cve}" if cve else ""}</td>'
-            f'{td}white-space:nowrap;">{bag}{renk};font-weight:bold;text-decoration:none;">{onem}</a></td></tr>')
+            f'<tr><td class="o" width="84" align="center" bgcolor="{zemin}">{bag}{yazi}">{onem}</a></td>'
+            f'<td><b>{bag}#1b2033">{baslik}</a></b>{f"<br>{cve}" if cve else ""}</td>'
+            f'<td class="u" valign="top">{bag}#1b2033">{html.escape(article.get("matched_product", "—"))}</a></td></tr>')
 
     tum = {c for a, _ in haberler for c in cveleri(a)}
     acil = len(kritik_cveler(list(tum), puanlar))
     sayi = f" ({len(tum)} CVE{f', {acil} acil' if acil else ''})" if tum else ""
     return (
         f'<h2 style="margin:0 0 8px;font-size:18px;">Zafiyetler{sayi}</h2>'
-        '<table width="100%" cellpadding="8" cellspacing="0" style="margin:0 0 28px;font-size:13px;">'
-        '<tr style="background:#eef1f5;"><th align="left">Ürün</th><th align="left">Zafiyet</th><th align="left">Önem</th></tr>'
+        '<table width="100%" cellpadding="8" cellspacing="0" bgcolor="#ffffff" class="z">'
+        '<tr style="color:#565d73;"><th style="padding:9px 4px;font-weight:normal;">Önem</th>'
+        '<th align="left" style="padding:9px 14px;font-weight:normal;">Zafiyet</th>'
+        '<th align="left" style="padding:9px 4px;font-weight:normal;">Ürün</th></tr>'
         + "".join(satirlar) + "</table>")
 
 
@@ -2239,7 +2270,7 @@ def render_briefing_block(article: dict, analiz: dict, img_cid: str | None,
     Tek istisna, aşağıda kendi ürettiğimiz <span> etiketidir.
     """
     severite = analiz.get("severite", "DÜŞÜK")
-    renk = SEVERITE_RENK.get(severite, SEVERITE_RENK["DÜŞÜK"])
+    zemin, yazi = SEVERITE_RENK.get(severite, SEVERITE_RENK["DÜŞÜK"])
 
     def alan(ad: str, varsayilan: str = "Belirtilmemiş") -> str:
         return html.escape(str(analiz.get(ad) or varsayilan))
@@ -2252,40 +2283,34 @@ def render_briefing_block(article: dict, analiz: dict, img_cid: str | None,
     # üretmektense yabancı dilde başlık göstermek yeğdir.
     baslik = html.escape(str(analiz.get("baslik") or article.get("title") or "Başlıksız"))
 
-    gorsel = ""
-    if img_cid:
-        gorsel = (
-            f'<img src="cid:{html.escape(img_cid)}" '
-            f'alt="{baslik}" '
-            'width="640" style="display:block;max-width:100%;height:auto;margin:0 0 12px;">'
-        )
+    # alt boş: başlık zaten hemen üstünde yazıyor
+    gorsel = f'<img src="cid:{html.escape(img_cid)}" alt="" width="640">' if img_cid else ""
 
     acil = kritik_cveler(cveler, puanlar or {})
     etiket = f"Önem: {html.escape(severite)}"
     if acil:
-        renk = SEVERITE_RENK["YÜKSEK"]
-        etiket = (f'<span style="background:{renk};color:#ffffff;padding:3px 8px;">'
-                  f'⚠️ ACİL · CVSS {puanlar[acil[0]]:.1f}</span>')
+        zemin, yazi = ACIL_RENK
+        etiket = f"⚠️ ACİL · CVSS {puanlar[acil[0]]:.1f}"
 
     oneri = f"<br>{alan('oneri')}" if analiz.get("oneri") else ""
 
-    def satir(ad: str, deger: str) -> str:
-        return f'<p style="margin:0 0 6px;"><strong>{ad}:</strong> {deger}</p>'
+    satirlar = "".join((
+        _satir("🔴 Etkilenen Sürümler", alan("etkilenen_surumler")),
+        _satir("🟢 Yamalı Sürümler", f"<b>{alan('yamali_surumler')}</b>"),
+        _cve_satiri(cveler, puanlar),
+        _satir("🎯 Etkilenen", alan("etkilenen_kapsam")),
+        _satir("💾 Eşleşen Ürün", html.escape(str(article.get("matched_product", "—")))),
+        _satir("📅 Haber Tarihi", html.escape(_haber_tarihi(article))),
+    ))
 
     return f"""<a name="{_capa(article)}"></a>
-<div style="margin:0 0 24px;padding:16px;border:1px solid #d9dee6;border-left:4px solid {renk};">
-  <p style="margin:0 0 8px;font-size:12px;font-weight:bold;color:{renk};">{etiket}</p>
-  <h3 style="margin:0 0 10px;font-size:18px;line-height:1.35;">{baslik}</h3>
-  {gorsel}
-  <p style="margin:0 0 12px;">{ozet}</p>
-  <p style="margin:0 0 14px;padding:10px 12px;background:#e8eefb;"><strong>🛡️ Aksiyon:</strong> {alan('aksiyon', 'Güncellemeleri takip et.')}{oneri}</p>
-  {satir('📅 Haber Tarihi', html.escape(_haber_tarihi(article)))}
-  {satir('💾 Eşleşen Ürün', html.escape(str(article.get('matched_product', '—'))))}{_cve_satiri(cveler, puanlar)}
-  {satir('🔴 Etkilenen Sürümler', alan('etkilenen_surumler'))}
-  {satir('🟢 Yamalı Sürümler', alan('yamali_surumler'))}
-  {satir('🎯 Etkilenen', alan('etkilenen_kapsam'))}
-  <p style="margin:14px 0 0;"><a href="{html.escape(article.get('link', '#'))}" style="display:inline-block;padding:10px 18px;background:#14213d;color:#ffffff;text-decoration:none;font-weight:bold;">Habere git →</a></p>
-</div>"""
+<table class="k" role="presentation" width="100%" cellpadding="12" cellspacing="0" bgcolor="#ffffff">
+<tr><td class="e" bgcolor="{zemin}" style="color:{yazi}">{etiket}</td></tr>
+<tr><td class="b" bgcolor="#0f1224"><h3 style="color:#ffffff">{baslik}</h3>{gorsel}</td></tr>
+<tr><td class="g"><p>{ozet}</p>
+<p class="a"><b>🛡️ Aksiyon: {alan('aksiyon', 'Güncellemeleri takip et.')}</b>{oneri}</p>
+<table class="s" width="100%" cellpadding="4" cellspacing="0">{satirlar}</table>
+<a class="h" href="{html.escape(article.get('link', '#'))}" style="background:#0f1224;color:#ffffff">Habere git →</a></td></tr></table>"""
 
 
 # Severite sıralaması — brifingde en kritik haber en üstte olmalı.

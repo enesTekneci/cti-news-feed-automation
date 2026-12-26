@@ -46,7 +46,7 @@ def test_cve_satiri():
 
     s = cti._cve_satiri(["CVE-2026-1111", "CVE-2026-2222"])
     kontrol("CVE'ler virgülle yan yana yazılır", "CVE-2026-1111, CVE-2026-2222" in duz(s))
-    kontrol("satır 'CVE (CVSS):' etiketi taşıyor", "CVE (CVSS):</strong>" in s)
+    kontrol("satır 'CVE (CVSS):' etiketi taşıyor", "CVE (CVSS):</td>" in s)
     kontrol("az sayıda CVE'de 'daha' eki YOK", "tane daha" not in s)
 
     cok = [f"CVE-2026-{1000+i}" for i in range(20)]
@@ -73,17 +73,17 @@ ANALIZ = {"baslik": "FortiOS'ta kritik açık", "severite": "YÜKSEK", "ozet": "
 def test_render_entegrasyon():
     h = cti.render_briefing_block(ARTICLE, ANALIZ, None, ["CVE-2026-1111", "CVE-2026-2222"])
     kontrol("brifing bloğunda CVE satırı görünüyor",
-            "CVE (CVSS):</strong>" in h and "CVE-2026-1111, CVE-2026-2222" in duz(h))
+            "CVE (CVSS):</td>" in h and "CVE-2026-1111, CVE-2026-2222" in duz(h))
 
     h_yok = cti.render_briefing_block(ARTICLE, ANALIZ, None, [])
-    kontrol("CVE'siz makalede CVE satırı HİÇ yok", "CVE (CVSS):</strong>" not in h_yok)
+    kontrol("CVE'siz makalede CVE satırı HİÇ yok", "CVE (CVSS):</td>" not in h_yok)
 
     h_vars = cti.render_briefing_block(ARTICLE, ANALIZ, None)
     kontrol("cveler parametresi verilmezse (geriye uyumluluk) çökmez, satır yok",
-            "CVE (CVSS):</strong>" not in h_vars and "FortiOS&#x27;ta kritik açık" in h_vars)
+            "CVE (CVSS):</td>" not in h_vars and "FortiOS&#x27;ta kritik açık" in h_vars)
 
-    kontrol("CVE satırı 'Eşleşen Ürün'den SONRA geliyor",
-            h.index("Eşleşen Ürün") < h.index("CVE (CVSS):</strong>") < h.index("Etkilenen Sürümler"))
+    kontrol("CVE satırı sürüm bilgilerinin hemen altında",
+            h.index("Yamalı Sürümler") < h.index("CVE (CVSS):</td>") < h.index("🎯 Etkilenen"))
 
 
 # ── fetch_cve_context sözleşmesi (ağsız: fetch_cve_record sahte) ──
