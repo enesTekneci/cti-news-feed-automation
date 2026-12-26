@@ -21,7 +21,7 @@ DRY_RUN=true venv/bin/python cti_automation.py   # gercek veri, mail atmaz
 
 ## GitHub Actions
 
-`.github/workflows/cti-briefing.yml` brifingi calistirir; gereken secret'lar dosyanin basinda yazilidir. Zamanlayici su an kapali, workflow disaridan `workflow_dispatch` ile tetikleniyor. `tests.yml` her push ve PR'da testleri calistirir.
+`.github/workflows/cti-briefing.yml` brifingi calistirir; gereken secret'lar dosyanin basinda yazilidir. GitHub'in kendi zamanlayicisi kapali; workflow'u her gun 08:15'te (Istanbul) [cron-job.org](https://cron-job.org) GitHub API'si uzerinden (`workflow_dispatch`) tetikler. Mail gelmezse once oradaki gorevi ve kullandigi GitHub token'inin suresini kontrol et. `tests.yml` her push ve PR'da testleri calistirir.
 
 ---
 
