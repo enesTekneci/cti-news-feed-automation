@@ -18,6 +18,6 @@ gerek yoktur.
 
 **Sınır durum:** `workflow_dispatch` ile `dry_run=true` çalıştırılan bir
 görev de `success` ile biter ama **Gönderildi** SAYILMAZ (mail atılmadı).
-Dedup mantığı bunu, çalıştırmanın "Dry run onizlemesini yukle" adımını
+Dedup mantığı bunu, çalıştırmanın "Dry run tamamlandi" adımını
 başarıyla çalıştırıp çalıştırmadığına bakarak ayırt eder (bu adım sadece
 `dry_run=true` iken çalışır).

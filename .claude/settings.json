@@ -1,0 +1,19 @@
+{
+  "permissions": {
+    "deny": ["Read(./.env)", "Edit(./.env)"]
+  },
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "jq -r '.tool_input.file_path // empty' | grep -q '\\.py$' || exit 0; cd \"$CLAUDE_PROJECT_DIR\" || exit 0; out=$(venv/bin/python tests/calistir.py --agsiz 2>&1) || { echo \"$out\" | grep -E '✗|Error|BAŞARISIZ' >&2; exit 2; }",
+            "timeout": 60
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,6 +1,33 @@
-# CTI News Feed Automation — Linux/Ubuntu Kurulum Rehberi
+# CTI News Feed Automation
 
-Bu rehber, CTI News Feed Automation projesini Ubuntu sunucusuna kurmak ve systemd timer ile her gun otomatik calistirmak icin gereken tum adimlari icerir.
+Guvenlik haber kaynaklarini tarar, urun envanterinizle eslestirir, Gemini ile analiz eder ve Turkce bir tehdit brifingini e-postayla gonderir.
+
+E-postada:
+- **Zafiyet tablosu:** En ustte urun, zafiyet ve onem derecesi. Satira tiklayinca maildeki ilgili habere iner (bazi mobil uygulamalar mail ici baglantiyi desteklemez). CVSS 9.0 ve uzeri "Acil" sayilir ve sayisi konu satirinda yazar.
+- **Haber analizleri:** ozet, aksiyon, etkilenen ve yamali surumler, CVE.org'daki CVSS puanlariyla tum CVE'ler.
+
+CVE'ler haber metninden alinir: bir bultende gecen CVE, eslesen urununuzu dogrudan etkilemiyor olabilir.
+
+## Yerelde calistirma ve test
+
+```bash
+python3 -m venv venv
+venv/bin/pip install -r requirements.txt
+cp .env.example .env                    # kendi degerlerinizle doldurun
+venv/bin/python tests/calistir.py       # testler (secret gerekmez)
+venv/bin/python tests/onizleme.py       # ornek e-posta: logs/onizleme.html
+DRY_RUN=true venv/bin/python cti_automation.py   # gercek veri, mail atmaz
+```
+
+## GitHub Actions
+
+`.github/workflows/cti-briefing.yml` brifingi calistirir; gereken secret'lar dosyanin basinda yazilidir. Zamanlayici su an kapali, workflow disaridan `workflow_dispatch` ile tetikleniyor. `tests.yml` her push ve PR'da testleri calistirir.
+
+---
+
+# Linux/Ubuntu Kurulum Rehberi
+
+Projeyi Ubuntu sunucusuna kurup systemd timer ile her gun calistirmak icin gereken adimlar.
 
 ---
 
@@ -80,6 +107,7 @@ sudo mkdir -p /opt/cti-project/logs
 # Gerekli dosyalari kopyala
 sudo cp /tmp/cti-project-repo/cti_automation.py /opt/cti-project/
 sudo cp /tmp/cti-project-repo/requirements.txt  /opt/cti-project/
+sudo cp -R /tmp/cti-project-repo/assets         /opt/cti-project/
 sudo cp /tmp/cti-project-repo/.env.example       /opt/cti-project/.env
 
 # Gecici klasoru temizle
@@ -102,6 +130,8 @@ SMTP_USERNAME=sizin-adres@gmail.com
 SMTP_PASSWORD=xxxx xxxx xxxx xxxx     # Gmail App Password (16 haneli)
 EMAIL_FROM=sizin-adres@gmail.com
 EMAIL_TO=alici-adres@gmail.com
+INVENTORY_JSON=["Nginx","Openssh"]    # urun envanteriniz, tek satir JSON
+VENDOR_ALIASES_JSON=[]                # ornek icin .env.example
 ```
 
 **Gmail App Password nasil alinir:**
@@ -152,7 +182,7 @@ Total articles fetched: 6535
 Articles from last 24h: 283
 Articles matching inventory: 28
 Sending 28 articles to Gemini for analysis...
-Email sent to alici-adres@gmail.com
+Email sent to 1 recipient(s)
 Threat briefing sent successfully.
 CTI News Feed Automation — finished
 ```
@@ -187,6 +217,7 @@ ExecStart=/opt/cti-project/venv/bin/python3 /opt/cti-project/cti_automation.py
 User=cti
 Group=cti
 Restart=no
+TimeoutStartSec=1800
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
@@ -364,7 +395,8 @@ cd /tmp
 git clone <REPO_URL> cti-update
 sudo cp /tmp/cti-update/cti_automation.py /opt/cti-project/
 sudo cp /tmp/cti-update/requirements.txt  /opt/cti-project/
-sudo chown cti:cti /opt/cti-project/cti_automation.py
+sudo cp -R /tmp/cti-update/assets         /opt/cti-project/
+sudo chown -R cti:cti /opt/cti-project
 sudo chmod 700 /opt/cti-project/cti_automation.py
 
 # Bagimliliklari guncelle

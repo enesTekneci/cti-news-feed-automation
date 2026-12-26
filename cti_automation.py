@@ -2,7 +2,7 @@
 """
 CTI News Feed Automation
 Fetches security RSS feeds, matches against product inventory,
-analyzes with Gemini AI, and sends email briefings via Exchange SMTP.
+analyzes with Gemini AI, and sends email briefings via SMTP.
 
 Çalışma akışı:
   1. Tüm RSS feed'lerini paralel olarak çek (FEEDS listesi)
@@ -15,11 +15,14 @@ analyzes with Gemini AI, and sends email briefings via Exchange SMTP.
 # Standart kütüphane modülleri
 import os
 import re
+import ipaddress                     # İç ağ adresi tespiti (SSRF)
 import json                          # Envanter/alias + Gemini JSON çıktısı
+import hashlib                       # Mail içi bağlantı adları
 import html                          # HTML escape (model çıktısı için ZORUNLU)
 import logging
 import logging.handlers              # RotatingFileHandler (log boyut sınırı)
 import smtplib                       # SMTP ile e-posta gönderme
+import socket                        # Alan adı çözme (SSRF kontrolü)
 import ssl                           # STARTTLS bağlantısı
 import threading                     # Haber-başına analiz worker'ları
 import time                          # Hız sınırı / süre bütçesi
@@ -29,7 +32,7 @@ from datetime import datetime, timedelta, timezone
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from email.mime.image import MIMEImage
-from concurrent.futures import ThreadPoolExecutor, as_completed  # Paralel RSS çekme
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait  # Paralel RSS çekme
 from pathlib import Path
 
 # Üçüncü parti paketler
@@ -56,10 +59,14 @@ _TR_DAYS = {
 }
 
 
+# Türkiye kalıcı olarak UTC+3; Actions sunucusu UTC çalışıyor
+_TURKIYE = timezone(timedelta(hours=3))
+
+
 def turkish_date(dt: datetime | None = None) -> str:
     """'17 Mayıs 2026, Cumartesi' formatında Türkçe tarih döndürür."""
     if dt is None:
-        dt = datetime.now()
+        dt = datetime.now(_TURKIYE)
     return f"{dt.day} {_TR_MONTHS[dt.month]} {dt.year}, {_TR_DAYS[dt.weekday()]}"
 
 
@@ -116,7 +123,8 @@ ZENGIN_RSS_ESIGI    = 3_000
 # kesinleştirilmeli — bkz. plan dosyası "Doğrulama" bölümü.
 GEMINI_BODY_CHARS   = 12_000
 MAX_DOWNLOAD_BYTES     = 2_000_000   # İndirme tavanı (optimizasyon öncesi)
-IMAGE_TARGET_WIDTH     = 1280        # 640px görüntüleme × 2 (retina)
+IMAGE_SIZE             = (1280, 400) # Maildeki HER görselin boyutu (640x200 × 2, retina)
+IMAGE_BACKGROUND       = (15, 18, 36)  # Yedek görsellerin zemin rengi
 IMAGE_JPEG_QUALITY     = 85
 MAX_TOTAL_IMAGE_BYTES  = 5_000_000   # Tüm görsellerin toplam tavanı
 IMAGE_FETCH_TIMEOUT    = 8
@@ -207,6 +215,8 @@ def _load_json_env(var_name: str, description: str) -> list:
 
 
 INVENTORY = _load_json_env("INVENTORY_JSON", "ürün envanteri")
+if not isinstance(INVENTORY, list) or not INVENTORY:
+    raise RuntimeError("INVENTORY_JSON boş olmayan bir JSON dizisi olmalı")
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 #  RSS FEEDS
@@ -501,7 +511,7 @@ def score_article(text: str, title: str = "", matched_product: str = "") -> int:
         total += _CVE_PRESENT_BONUS
 
     cvss = max_cvss(text)
-    if cvss >= 9.0:
+    if cvss >= CVSS_KRITIK:
         total += _CVSS_CRITICAL_BONUS
     elif cvss >= 7.0:
         total += _CVSS_HIGH_BONUS
@@ -527,7 +537,9 @@ VENDOR_ALIASES = _load_json_env("VENDOR_ALIASES_JSON", "vendor alias eşleştirm
 #       ayıklamaya gerek yok.
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-SEVERITE_RENK = {"YÜKSEK": "#dc3545", "ORTA": "#fd7e14", "DÜŞÜK": "#28a745"}
+# Beyaz/açık zeminde metin olarak da okunur tonlar (kontrast >= 4.5:1)
+SEVERITE_RENK = {"YÜKSEK": "#b42318", "ORTA": "#a84300", "DÜŞÜK": "#067647"}
+CVSS_KRITIK = 9.0  # CVSS "Critical" aralığının resmi alt sınırı
 
 # Gemini structured-output şeması. response_schema ile birlikte verildiğinde
 # model bu alanların DIŞINA çıkamaz ve eksik alan döndüremez.
@@ -762,30 +774,50 @@ _REQUEST_HEADERS = {
     "Accept-Language": "en-US,en;q=0.9",
 }
 
-# SSRF koruması: iç ağ adreslerine istek yapılmasını engelle
-# (saldırgan RSS feed'inde 127.0.0.1, AWS metadata URL'si vb. enjekte ederse engeller)
-_SSRF_BLOCKED = re.compile(
-    r"^https?://("
-    r"localhost|127\.|10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\."
-    r"|169\.254\.|0\.0\.0\.0|\[::1\]|metadata\.google"
-    r")",
-    re.IGNORECASE,
-)
+# Makale sayfası indirme tavanı (en büyük bilinen kaynak: ~0,7 MB'lık arşiv sayfası)
+MAX_PAGE_BYTES = 5_000_000
 
 
-def _ssrf_kontrol(url: str, asama: str) -> bool:
-    """URL SSRF kara listesine takılıyorsa logla ve True döndür (= engelle).
+def _genel_adres_mi(host: str | None) -> bool:
+    """Host'un çözüldüğü TÜM adresler genel internette mi?
 
-    fetch_article_page VE process_image AYNI deseni (istek öncesi + redirect
-    SONRASI nihai adres) uygular — iç ağa yönlendirme bilinen bir SSRF
-    bypass yöntemi olduğu için ikisi de iki kez kontrol eder. Tek yerde
-    tanımlanır ki biri güncellenince öteki unutulmasın (2026-09-11'e kadar
-    fetch_article_page'in post-redirect kontrolü eksikti).
+    URL metnine değil çözülen adrese bakılır: onluk IP yazımı, "x@127.0.0.1"
+    veya iç ağa çözülen bir alan adı metin tabanlı listeden kaçabiliyordu.
     """
-    if _SSRF_BLOCKED.search(url):
-        log.warning("SSRF blocked (%s): %s", asama, url)
-        return True
-    return False
+    if not host:
+        return False
+    adresler = {ipaddress.ip_address(b[4][0].split("%")[0]) for b in socket.getaddrinfo(host, None)}
+    return all((getattr(ip, "ipv4_mapped", None) or ip).is_global for ip in adresler)
+
+
+class _GuvenliAdapter(requests.adapters.HTTPAdapter):
+    """İç ağa giden isteği göndermeden engeller — her yönlendirme de buradan geçer.
+
+    shortcut: kontrol ile bağlantı arasında DNS yanıtı değişebilir (rebinding);
+    iç ağı hassas bir sunucuda çalıştırılacaksa çıkış güvenlik duvarı eklenmeli.
+    """
+
+    def send(self, request, **kwargs):
+        host = urllib.parse.urlsplit(request.url).hostname
+        if not _genel_adres_mi(host):
+            raise requests.ConnectionError(f"SSRF engellendi: {host}")
+        return super().send(request, **kwargs)
+
+
+def _guvenli_indir(url: str, timeout: int, tavan: int) -> tuple[requests.Response, bytes]:
+    """Güvenilmeyen URL'yi indir. `tavan` aşılırsa indirme kesilir (len > tavan)."""
+    with requests.Session() as session:
+        session.max_redirects = 3
+        session.mount("http://", _GuvenliAdapter())
+        session.mount("https://", _GuvenliAdapter())
+        with session.get(url, headers=_REQUEST_HEADERS, timeout=timeout, stream=True) as resp:
+            resp.raise_for_status()
+            veri = bytearray()
+            for parca in resp.iter_content(chunk_size=8192):
+                veri += parca
+                if len(veri) > tavan:
+                    break
+            return resp, bytes(veri)
 
 
 _OG_IMAGE_RE = re.compile(
@@ -840,26 +872,15 @@ def fetch_article_page(url: str, timeout: int = ARTICLE_PAGE_FETCH_TIMEOUT_SEC) 
     """
     if not url or not url.startswith("http"):
         return "", ""
-    if _ssrf_kontrol(url, "article pre-request"):
-        return "", ""
     try:
-        # max_redirects=3: sonsuz redirect loop'unu önler
-        session = requests.Session()
-        session.max_redirects = 3
-        resp = session.get(
-            url, headers=_REQUEST_HEADERS, timeout=timeout, verify=True,
-            allow_redirects=True,
-        )
-        resp.raise_for_status()
-
-        # SSRF: redirect sonrası NIHAI adresi tekrar kontrol et
-        # (iç ağa yönlendirme bilinen bypass yöntemidir)
-        if _ssrf_kontrol(resp.url, "article post-redirect"):
-            return "", ""
+        resp, veri = _guvenli_indir(url, timeout, MAX_PAGE_BYTES)
+        # charset yoksa requests ISO-8859-1 varsayıp UTF-8 sayfaları bozuyor
+        charset = "charset" in resp.headers.get("Content-Type", "").lower()
+        sayfa = veri.decode(resp.encoding if charset and resp.encoding else "utf-8", errors="replace")
 
         # og:image çıkar (sayfa başındaki meta tag'lerde aranır, ilk 8KB yeterli)
         og_image = ""
-        m = _OG_IMAGE_RE.search(resp.text[:8192])
+        m = _OG_IMAGE_RE.search(sayfa[:8192])
         if m:
             og_image = m.group(1) or m.group(2) or ""
 
@@ -867,7 +888,7 @@ def fetch_article_page(url: str, timeout: int = ARTICLE_PAGE_FETCH_TIMEOUT_SEC) 
         # tek-sayfa arşiv/SSS siteleri için); tutmazsa (çoğu haber sitesi)
         # normal ana-bölge izolasyonuna düş. İkisi de zaten strip()'li/
         # boşluğu tekleştirilmiş döner, ekstra _WHITESPACE.sub gerekmiyor.
-        metin = _fragment_bolumu_cikar(url, resp.text) or _ana_metin_cikar(resp.text)
+        metin = _fragment_bolumu_cikar(url, sayfa) or _ana_metin_cikar(sayfa)
         return metin[:MAX_BODY_CHARS], og_image
     except Exception as exc:
         # Bir makale çekilemese bile diğerleri devam etmeli — sessizce logla
@@ -1339,7 +1360,7 @@ def match_articles(articles: list[dict]) -> list[dict]:
     product_patterns = [(p, _product_pattern(p)) for p in exact_products]
     alias_patterns = [(a, _product_pattern(a)) for a in active_aliases]
 
-    seen_token_sets: list[frozenset[str]] = []
+    seen_haberler: list[tuple[frozenset[str], set[str]]] = []  # (başlık kelimeleri, CVE'ler)
     seen_cves: set[str] = set()
     matches = []
 
@@ -1363,8 +1384,12 @@ def match_articles(articles: list[dict]) -> list[dict]:
             continue
 
         # 3) Yinelenen başlık (birebir veya yakın benzer)
+        #    İki haberin de CVE'si varsa ve bu yenisini getiriyorsa tekrar değildir:
+        #    VulDB/cvefeed başlıkları yalnızca CVE numarasıyla ayrışıyor.
         tokens = _title_tokens(norm_title)
-        if _is_near_duplicate(tokens, seen_token_sets):
+        cves = {c.upper() for c in _CVE_RE.findall(text)}
+        yeni_cve = bool(cves - seen_cves)
+        if _is_near_duplicate(tokens, [t for t, c in seen_haberler if not (yeni_cve and c)]):
             continue
 
         # 4) Ürün eşleştir — önce envanter adları, sonra alias'lar
@@ -1375,17 +1400,17 @@ def match_articles(articles: list[dict]) -> list[dict]:
             continue
 
         # 5) CVE tabanlı çapraz-feed dedup: aynı CVE'yi işleyen ikinci haber
-        #    aynı brifingde ayrı blok olarak yer kaplamasın.
-        cves = {c.upper() for c in _CVE_RE.findall(text)}
-        if 0 < len(cves) <= _MAX_CVES_FOR_DEDUP and cves & seen_cves:
+        #    aynı brifingde ayrı blok olarak yer kaplamasın. Yeni CVE getiren kalır.
+        if 0 < len(cves) <= _MAX_CVES_FOR_DEDUP and not yeni_cve:
             continue
 
-        seen_token_sets.append(tokens)
+        seen_haberler.append((tokens, cves))
         seen_cves |= cves
         matches.append({
             "title": title,
             "link": article.get("link", ""),
             "pubDate": article.get("pubDate", ""),
+            "parsed_date": article.get("parsed_date"),
             "matched_product": matched_product,
             # 2026-09-10: eskiden burada "content": clean_content[:500] vardı —
             # KÜÇÜK HARFE çevrilmiş (norm()) ve 500 karaktere kırpılmıştı, tek
@@ -1431,14 +1456,14 @@ def match_articles(articles: list[dict]) -> list[dict]:
 # model yapar, biz sadece doğru kaynağı önüne koyarız.
 CVE_API_URL = "https://cveawg.mitre.org/api/cve/{cve}"
 CVE_API_TIMEOUT = 10
-MAX_CVE_PER_ARTICLE = 3      # Patch Tuesday derlemeleri onlarca CVE içerebiliyor
-# Brifingde "CVE:" satırında gösterilecek azami CVE sayısı. CVE.org'dan veri
-# çekme limitinden (MAX_CVE_PER_ARTICLE) AYRI: çekmek ağ maliyeti, göstermek
-# sadece yer kaplar. 2026-09-22 ölçümü: 35 makalenin 4'ünde 10+ CVE vardı,
-# en uçta 98 (Ubuntu kernel advisory'si) — limitsiz bırakmak brifingi bir
-# CVE duvarına çevirirdi. Limit aşılırsa "ve N tane daha" eki yazılır.
-MAX_CVE_IN_BRIEFING = 8
-_cve_cache: dict[str, str] = {}          # Aynı CVE birden çok haberde geçebilir
+# Tüm CVE kayıtları için toplam süre: servis yavaşsa brifing puansız da gider
+CVE_TOTAL_BUDGET_SEC = 90
+MAX_CVE_PER_ARTICLE = 3      # Modele verilecek sürüm bağlamı limiti (haber başına)
+# Üstteki tabloda haber başına gösterilecek azami CVE; tamamı haberin kendi
+# bölümünde yazar. 2026-09-22 ölçümü: 35 makalenin 4'ünde 10+ CVE vardı, en uçta
+# 98 (Ubuntu kernel advisory'si). Limit aşılırsa "ve N tane daha" eki yazılır.
+MAX_CVE_IN_TABLE = 8
+_cve_cache: dict[str, tuple[str, float | None]] = {}  # Aynı CVE birden çok haberde geçebilir
 _cve_cache_lock = threading.Lock()
 
 
@@ -1471,16 +1496,36 @@ def _format_cve_versions(data: dict) -> str:
     return "\n".join(satirlar)
 
 
-def fetch_cve_record(cve_id: str) -> str:
-    """Tek bir CVE'nin resmi kaydından sürüm özetini getir (önbellekli).
+def _cvss_puani(data: dict) -> float | None:
+    """CVE kaydındaki en yüksek CVSS v3/v4 taban puanı; yoksa None.
 
-    Kayıt bulunamazsa veya istek başarısız olursa boş string döner — analiz
+    Puanı bazen üretici (CNA), bazen CISA (ADP) yazar. Farklılarsa yüksek olan
+    alınır: triyajda fazla uyarmak, kritik bir açığı kaçırmaktan iyidir.
+    v2 sayılmaz — ölçeğinde "Critical" aralığı yok.
+    """
+    kaplar = data.get("containers", {})
+    puanlar = []
+    for kap in [kaplar.get("cna", {}), *kaplar.get("adp", [])]:
+        for metrik in kap.get("metrics", []):
+            for ad, deger in metrik.items():
+                if not ad.startswith(("cvssV3", "cvssV4")):
+                    continue
+                puan = deger.get("baseScore")
+                if isinstance(puan, (int, float)) and 0 <= puan <= 10:
+                    puanlar.append(float(puan))
+    return max(puanlar, default=None)
+
+
+def fetch_cve_record(cve_id: str) -> tuple[str, float | None]:
+    """Tek bir CVE'nin resmi kaydından (sürüm özeti, CVSS puanı) getir (önbellekli).
+
+    Kayıt bulunamazsa veya istek başarısız olursa ("", None) döner — analiz
     her hâlükârde makale metniyle devam eder, bu bir ZENGİNLEŞTİRME'dir.
     """
     with _cve_cache_lock:
         if cve_id in _cve_cache:
             return _cve_cache[cve_id]
-    sonuc = ""
+    sonuc: tuple[str, float | None] = ("", None)
     try:
         resp = requests.get(
             CVE_API_URL.format(cve=cve_id),
@@ -1488,7 +1533,8 @@ def fetch_cve_record(cve_id: str) -> str:
             headers={"User-Agent": _FEED_UA_PRIMARY, "Accept": "application/json"},
         )
         if resp.status_code == 200:
-            sonuc = _format_cve_versions(resp.json())
+            veri = resp.json()
+            sonuc = (_format_cve_versions(veri), _cvss_puani(veri))
     except Exception as exc:
         log.debug("CVE kaydı alınamadı (%s): %s", cve_id, exc)
     with _cve_cache_lock:
@@ -1507,54 +1553,59 @@ def makale_cveleri(article: dict, sayfa_metni: str = "") -> list[str]:
     sayfa hiç çekilmemiş (ZENGIN_RSS_ESIGI kısayolu) ya da JS kabuğu (MSRC)
     olabilir; o durumda CVE yalnızca RSS metninde geçer.
 
-    Kırpma YAPMAZ — çağıran kendi limitini uygular (çekme limiti ile gösterim
-    limiti farklı, bkz. MAX_CVE_PER_ARTICLE / MAX_CVE_IN_BRIEFING).
+    Modelin gördüğü metin kadarı taranır. CVE listesi kırpılmaz — çağıran
+    kendi limitini uygular (bkz. MAX_CVE_PER_ARTICLE / MAX_CVE_IN_TABLE).
     """
-    rss = (article.get("rss_metni") or "")[:4000]
-    metin = f"{article.get('title', '')} {rss} {sayfa_metni[:4000]}"
+    rss = (article.get("rss_metni") or "")[:GEMINI_BODY_CHARS]
+    metin = f"{article.get('title', '')} {rss} {sayfa_metni[:GEMINI_BODY_CHARS]}"
     # dict.fromkeys: sırayı koruyarak tekilleştir (ilk geçen CVE en alakalısı)
     return list(dict.fromkeys(c.upper() for c in _CVE_RE.findall(metin)))
 
 
-def fetch_cve_context(articles: list[dict],
-                      bodies: dict[str, str]) -> tuple[dict[str, str], dict[str, list[str]]]:
-    """Makalelerde geçen CVE'lerin resmi sürüm kayıtlarını paralel topla.
+def fetch_cve_context(
+    articles: list[dict], bodies: dict[str, str],
+) -> tuple[dict[str, str], dict[str, list[str]], dict[str, float]]:
+    """Makalelerde geçen CVE'lerin resmi kayıtlarını paralel topla.
 
-    İKİ değer döner:
-      1. {makale linki: sürüm bağlamı} — modele verilecek yetkili CVE verisi;
-         boş değer "bu makale için ek veri yok" demektir.
-      2. {makale linki: [CVE kimlikleri]} — brifingdeki "CVE:" satırı için.
-         Aynı tarama zaten yapılıyordu, sonucu dışarı da veriliyor: ikinci bir
-         regex geçişi yapmanın anlamı yok.
-
-    CVE.org'dan veri ÇEKME ilk MAX_CVE_PER_ARTICLE ile sınırlı (ağ maliyeti),
-    ama dönen kimlik listesi kırpılmaz — gösterim limitini render katmanı
-    uygular (bkz. MAX_CVE_IN_BRIEFING).
+    ÜÇ değer döner:
+      1. {makale linki: sürüm bağlamı} — modele verilecek yetkili CVE verisi
+         (haber başına ilk MAX_CVE_PER_ARTICLE kayıt).
+      2. {makale linki: [CVE kimlikleri]} — kırpılmamış liste.
+      3. {CVE: CVSS puanı} — puanı bilinmeyen CVE burada YER ALMAZ.
     """
     makale_cve_listesi: dict[str, list[str]] = {}
-    tum_cveler: set[str] = set()
     for a in articles:
         cveler = makale_cveleri(a, bodies.get(a.get("link", ""), ""))
         if cveler:
             makale_cve_listesi[a.get("link", "")] = cveler
-            tum_cveler.update(cveler[:MAX_CVE_PER_ARTICLE])
 
-    if not tum_cveler:
-        return {}, makale_cve_listesi
+    if not makale_cve_listesi:
+        return {}, {}, {}
 
-    log.info("Fetching %d CVE records for authoritative version data...", len(tum_cveler))
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        pool.map(fetch_cve_record, tum_cveler)
+    # Her haberin ilk CVE'leri önce: süre bütçesi dolarsa en alakalılar elde olsun
+    listeler = list(makale_cve_listesi.values())
+    sirali_cveler = list(dict.fromkeys(
+        [c for l in listeler for c in l[:MAX_CVE_PER_ARTICLE]] + [c for l in listeler for c in l]))
+    log.info("Fetching %d CVE records (versions + CVSS)...", len(sirali_cveler))
+    pool = ThreadPoolExecutor(max_workers=8)
+    istekler = {c: pool.submit(fetch_cve_record, c) for c in sirali_cveler}
+    wait(istekler.values(), timeout=CVE_TOTAL_BUDGET_SEC)
+    pool.shutdown(cancel_futures=True)
+    kayitlar = {c: f.result() for c, f in istekler.items() if not f.cancelled()}
+    if len(kayitlar) < len(sirali_cveler):
+        log.warning("CVE süre bütçesi doldu — %d CVE'nin puanı alınamadı",
+                    len(sirali_cveler) - len(kayitlar))
 
     baglamlar: dict[str, str] = {}
     for link, cveler in makale_cve_listesi.items():
-        bloklar = [f"{c}:\n{fetch_cve_record(c)}"
-                   for c in cveler[:MAX_CVE_PER_ARTICLE] if fetch_cve_record(c)]
+        bloklar = [f"{c}:\n{kayitlar[c][0]}" for c in cveler[:MAX_CVE_PER_ARTICLE]
+                   if c in kayitlar and kayitlar[c][0]]
         if bloklar:
             baglamlar[link] = "\n".join(bloklar)
-    log.info("  %d/%d makale için resmi sürüm verisi bulundu",
-             len(baglamlar), len(articles))
-    return baglamlar, makale_cve_listesi
+    puanlar = {c: puan for c, (_, puan) in kayitlar.items() if puan is not None}
+    log.info("  %d/%d makale için resmi sürüm verisi, %d/%d CVE için CVSS puanı bulundu",
+             len(baglamlar), len(articles), len(puanlar), len(sirali_cveler))
+    return baglamlar, makale_cve_listesi, puanlar
 
 
 def fetch_article_bodies(articles: list[dict]) -> tuple[dict[str, str], dict[str, str]]:
@@ -1587,7 +1638,7 @@ def fetch_article_bodies(articles: list[dict]) -> tuple[dict[str, str], dict[str
 
 _PERMANENT_KEYWORDS = (
     "api key not valid", "api_key_invalid", "permission denied",
-    "invalid argument", "unauthenticated",
+    "unauthenticated",
 )
 _QUOTA_KEYWORDS = ("resource_exhausted", "quota", "rate limit", "not_found", "429")
 
@@ -1604,10 +1655,14 @@ def _is_quota_error(exc: Exception) -> bool:
 
 
 def _is_permanent_error(exc: Exception) -> bool:
-    """Hata kalıcı mı (geçersiz anahtar/istek)? Bunda hiçbir model işe yaramaz."""
+    """Hata kalıcı mı (geçersiz anahtar/yetki)? Bunda hiçbir model işe yaramaz.
+
+    Düz 400 buraya GİRMEZ: tek bir haberin içeriğinden kaynaklanabilir ve
+    bütün brifingi düşürmemeli. Geçersiz anahtar da 400 döner, metninden tanınır.
+    """
     msg = str(exc).lower()
     code = getattr(exc, "code", None)
-    return code in (400, 401, 403) or any(k in msg for k in _PERMANENT_KEYWORDS)
+    return code in (401, 403) or any(k in msg for k in _PERMANENT_KEYWORDS)
 
 
 # 2026-09-10, ikinci geçiş: _analiz_metni eskiden RSS + sayfayı HER ZAMAN
@@ -1810,11 +1865,13 @@ def analyze_articles(articles: list[dict], bodies: dict[str, str],
                 with pending_lock:
                     if kota_hatasi:
                         denemeler[index] -= 1
+                    elif getattr(exc, "code", None) == 400:
+                        denemeler[index] = MAX_ATTEMPTS_PER_ARTICLE  # aynı istek yine reddedilir
                     if denemeler[index] < MAX_ATTEMPTS_PER_ARTICLE:
                         pending.append((index, article))
                     else:
-                        log.warning("Makale %d deneme sonrası bırakıldı: %s",
-                                    MAX_ATTEMPTS_PER_ARTICLE, article.get("title", "")[:60])
+                        log.warning("Makale analizi bırakıldı: %s",
+                                    article.get("title", "")[:60])
                 if kota_hatasi:
                     log.warning("Model '%s' günlük kotası doldu, worker duruyor", model)
                     return
@@ -1894,59 +1951,53 @@ def analyze_articles(articles: list[dict], bodies: dict[str, str],
 # gelecekte ele alınabilecek bir iyileştirme notu olarak burada bırakıldı.
 EMAIL_TEMPLATE = """\
 <!DOCTYPE html>
-<html>
-<head><meta charset="utf-8"></head>
-<body style="margin:0;padding:20px;background:#f4f4f4;font-family:Arial,sans-serif;">
-  <div style="max-width:700px;margin:0 auto;background:#fff;border-radius:8px;overflow:hidden;box-shadow:0 2px 8px rgba(0,0,0,0.1);">
-    <div style="background:#1a1a2e;padding:24px 32px;">
-      <h1 style="margin:0;color:#fff;font-size:22px;">🛡️ CTI Günlük Tehdit Brifing</h1>
-      <p style="margin:6px 0 0;color:#a0a0c0;font-size:13px;">{date} — Otomatik Tarama Raporu</p>
-    </div>
-    <div style="padding:24px 32px;">
-      {content}
-    </div>
-    <div style="background:#f0f0f0;padding:16px 32px;text-align:center;font-size:12px;color:#888;">
-      Bu rapor CTI News Feed Automation tarafından otomatik olarak oluşturulmuştur.
-    </div>
-  </div>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>CTI Günlük Tehdit Brifingi</title>
+</head>
+<body style="margin:0;padding:0;background:#eef1f5;">
+<div style="display:none;max-height:0;overflow:hidden;">{preheader}</div>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#eef1f5;"><tr><td align="center" style="padding:16px 8px;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:700px;background:#ffffff;font-family:Arial,sans-serif;font-size:14px;line-height:1.5;color:#1f2937;">
+<tr><td style="background:#14213d;padding:22px 24px;">
+  <h1 style="margin:0;color:#ffffff;font-size:22px;line-height:1.3;">🛡️ CTI Günlük Tehdit Brifingi</h1>
+  <p style="margin:4px 0 0;color:#c7d0e0;font-size:13px;">{date}</p>
+</td></tr>
+<tr><td style="padding:24px;">
+{content}
+</td></tr>
+<tr><td style="background:#eef1f5;padding:16px 24px;text-align:center;font-size:12px;color:#566070;">
+  Bu rapor CTI News Feed Automation tarafından otomatik olarak oluşturulmuştur.<br>
+  CVSS puanları CVE.org kayıtlarından alınır.
+</td></tr>
+</table>
+</td></tr></table>
 </body>
 </html>"""
 
 # Eşleşen makale yokken gönderilen "temiz" e-posta içeriği
 NO_THREATS_CONTENT = """\
-<div style="padding:24px;text-align:center;">
-  <p style="font-size:48px;margin:0;">✅</p>
-  <h2 style="color:#28a745;">Tehdit Tespit Edilmedi</h2>
-  <p style="color:#555;">Bugün envanterinizdeki ürünleri etkileyen aktif bir tehdit veya kritik güvenlik açığı tespit edilmedi.</p>
-  <p style="color:#888;font-size:13px;margin-top:16px;">Sonraki taramada güncel durum tekrar bildirilecektir.</p>
+<div style="padding:24px 0;text-align:center;">
+  <h2 style="margin:0 0 8px;color:#067647;font-size:20px;">✅ Eşleşen tehdit yok</h2>
+  <p style="margin:0;">Son 24 saatteki haberlerde envanterinizdeki ürünlerle eşleşen bir tehdit veya güvenlik açığı bulunamadı.</p>
 </div>"""
 
 # Taşma tablosu — MAX_GEMINI_ARTICLES üzerindeki eşleşmeler için (Gemini analizi yok, sadece liste)
 OVERFLOW_HEADER = """\
-<div style="margin-top:32px;padding-top:24px;border-top:2px solid #e0e0e0;">
-  <h3 style="color:#495057;font-family:Arial,sans-serif;">📋 Ek Eşleşen Haberler ({count} adet)</h3>
-  <p style="color:#6c757d;font-size:13px;margin-bottom:16px;">Aşağıdaki haberler envanterinizle eşleşti ancak detaylı AI analizi kapsamı dışında kaldı. Gerekirse manuel inceleme yapın.</p>
-  <table style="width:100%;border-collapse:collapse;font-family:Arial,sans-serif;font-size:13px;">
-    <thead>
-      <tr style="background:#f8f9fa;">
-        <th style="text-align:left;padding:8px;border-bottom:1px solid #dee2e6;">Haber</th>
-        <th style="text-align:left;padding:8px;border-bottom:1px solid #dee2e6;">Ürün</th>
-      </tr>
-    </thead>
-    <tbody>
+<h2 style="margin:32px 0 4px;font-size:18px;">📋 Ek eşleşen haberler ({count})</h2>
+<p style="margin:0 0 12px;color:#566070;font-size:13px;">Envanterinizle eşleşti ancak ayrıntılı analiz edilmedi. Gerekirse elle inceleyin.</p>
+<table width="100%" cellpadding="8" cellspacing="0" style="border-collapse:collapse;font-size:13px;">
+<tr style="background:#eef1f5;"><th align="left">Haber</th><th align="left">Ürün</th></tr>
 """
 
 OVERFLOW_ROW = """\
-      <tr>
-        <td style="padding:8px;border-bottom:1px solid #f0f0f0;"><a href="{link}" style="color:#0366d6;text-decoration:none;">{title}</a></td>
-        <td style="padding:8px;border-bottom:1px solid #f0f0f0;color:#555;">{product}</td>
-      </tr>
+<tr><td style="border-bottom:1px solid #e3e7ed;"><a name="{capa}"></a><a href="{link}" style="color:#1d4ed8;">{title}</a>{cve}</td><td style="border-bottom:1px solid #e3e7ed;">{product}</td></tr>
 """
 
-OVERFLOW_FOOTER = """\
-    </tbody>
-  </table>
-</div>"""
+OVERFLOW_FOOTER = "</table>"
 
 
 def _vurgula_olay_tarihi(ozet: str, olay_tarihi: str) -> str:
@@ -1967,7 +2018,7 @@ def _vurgula_olay_tarihi(ozet: str, olay_tarihi: str) -> str:
         return ozet
     return ozet.replace(
         kacisli_tarih,
-        f'<span style="color:#0d6efd;">{kacisli_tarih}</span>',
+        f'<span style="color:#1d4ed8;">{kacisli_tarih}</span>',
         1,
     )
 
@@ -2002,10 +2053,8 @@ def filter_irrelevant_analyses(
 # olmadığı için (proje billing'i bilinçli olarak kapalı) API'den ÇAĞRILMIYOR
 # — kullanıcı kendi Nano Banana hesabıyla, burada verilen prompt'larla 6
 # görsel üretti, dosya olarak paylaştı; buraya assets/placeholders/ altına
-# 640x360 JPEG olarak optimize edilip commit edildi. Artık BURADA hiç çizim
+# IMAGE_SIZE boyutunda, simgeleri hizalı JPEG olarak commit edildi. Artık BURADA hiç çizim
 # yok, sadece statik dosya okuma + cache.
-PLACEHOLDER_WIDTH = 640
-PLACEHOLDER_HEIGHT = 360
 # Severite başına 2 varyant — hem severite tutarlılığı (renk) hem çeşitlilik
 # (aynı görsel hep tekrar etmesin) sağlar. index % bu değer ile DETERMİNİSTİK
 # seçilir (main() içinde) — rastgele DEĞİL, test edilebilir kalsın.
@@ -2084,28 +2133,105 @@ def assign_placeholder_images(
     return yeni_cid_map, list(kullanilanlar.items())
 
 
-def _cve_satiri(cveler: list[str] | None) -> str:
-    """Brifing bloğu için "CVE:" satırını üret — CVE yoksa BOŞ string.
+def kritik_cveler(cveler: list[str] | None, puanlar: dict[str, float]) -> list[str]:
+    """CVSS >= CVSS_KRITIK olan CVE'ler, yüksek puan önce."""
+    return sorted((c for c in cveler or [] if puanlar.get(c, 0) >= CVSS_KRITIK),
+                  key=lambda c: -puanlar[c])
 
-    Boş bir "CVE: —" satırı göstermek yerine satırı hiç basmıyoruz: 2026-09-22
-    ölçümünde makalelerin çoğunda (35'te 20) RSS metninde hiç CVE yoktu, her
-    bloğa boş bir alan eklemek brifingi gereksiz uzatırdı.
 
-    MAX_CVE_IN_BRIEFING üstü kırpılır ve kaç tane daha olduğu yazılır — bazı
-    toplu advisory'ler (Ubuntu kernel) 98 CVE içerebiliyor.
+def _capa(article: dict) -> str:
+    """Tablodan habere inen mail içi bağlantının hedef adı.
+
+    Hedef boş bir <a name="..."></a> olmalı: Gmail ve Outlook `id`'yi desteklemez.
     """
+    return "haber-" + hashlib.sha256(article.get("link", "").encode()).hexdigest()[:10]
+
+
+def _cve_metni(cveler: list[str], puanlar: dict[str, float], sinir: int | None = None) -> str:
+    """'CVE-… (9.8), CVE-…' — yüksek puanlı önce, puansızlar metindeki sırasıyla sonda.
+
+    `sinir` verilirse kısaltılmış düz metin, verilmezse CVE.org bağlantılı tam liste.
+    """
+    sirali = sorted(cveler, key=lambda c: -puanlar.get(c, -1))
+    parcalar = []
+    for c in sirali[:sinir]:
+        metin = html.escape(c)
+        if sinir is None:
+            metin = f'<a href="https://www.cve.org/CVERecord?id={metin}" style="color:#1d4ed8;">{metin}</a>'
+        parcalar.append(metin + (f" ({puanlar[c]:.1f})" if c in puanlar else ""))
+    kalan = len(cveler) - len(parcalar)
+    return ", ".join(parcalar) + (f" ve {kalan} tane daha" if kalan else "")
+
+
+def _cve_satiri(cveler: list[str] | None, puanlar: dict[str, float] | None = None) -> str:
+    """Brifing bloğunun "CVE (CVSS):" satırı — CVE yoksa BOŞ string."""
     if not cveler:
         return ""
-    gosterilen = [html.escape(c) for c in cveler[:MAX_CVE_IN_BRIEFING]]
-    kalan = len(cveler) - len(gosterilen)
-    metin = ", ".join(gosterilen)
-    if kalan > 0:
-        metin += f" <span style=\"color:#888;\">ve {kalan} tane daha</span>"
-    return f'\n  <p><strong>🔖 CVE:</strong> {metin}</p>'
+    return f'\n  <p style="margin:0 0 6px;"><strong>🔖 CVE (CVSS):</strong> {_cve_metni(cveler, puanlar or {})}</p>'
+
+
+def _onem(analiz: dict | None, cveler: list[str], puanlar: dict[str, float]) -> tuple[str, str]:
+    """Tablodaki (önem, renk): acil CVE > analizin severitesi > CVSS aralığı."""
+    if kritik_cveler(cveler, puanlar):
+        return "⚠️ Acil", SEVERITE_RENK["YÜKSEK"]
+    puan = max((puanlar[c] for c in cveler if c in puanlar), default=None)
+    if analiz:
+        severite = analiz.get("severite", "DÜŞÜK")
+    elif puan is None:
+        return "Puan yok", "#566070"
+    else:
+        severite = "YÜKSEK" if puan >= 7 else "ORTA" if puan >= 4 else "DÜŞÜK"
+    return html.escape(severite.capitalize()), SEVERITE_RENK.get(severite, SEVERITE_RENK["DÜŞÜK"])
+
+
+def build_tablo_html(haberler: list[tuple[dict, dict | None]], cve_listesi: dict[str, list[str]],
+                     puanlar: dict[str, float]) -> str:
+    """En üstteki özet: haber başına ürün, zafiyet ve önem; tıklanınca habere iner.
+
+    `haberler`: (makale, analiz) çiftleri; analiz edilemeyen haberde analiz None.
+    """
+    if not haberler:
+        return ""
+
+    def cveleri(article: dict) -> list[str]:
+        return cve_listesi.get(article.get("link", ""), [])
+
+    satirlar = []
+    for article, analiz in sorted(haberler, key=lambda h: not kritik_cveler(cveleri(h[0]), puanlar)):
+        onem, renk = _onem(analiz, cveleri(article), puanlar)
+        baslik = html.escape(str((analiz or {}).get("baslik") or article.get("title") or "Başlıksız"))
+        cve = _cve_metni(cveleri(article), puanlar, MAX_CVE_IN_TABLE)
+        bag = f'<a href="#{_capa(article)}" style="color:'
+        td = '<td style="border-bottom:1px solid #e3e7ed;'
+        satirlar.append(
+            f'<tr valign="top">{td}">{bag}#1f2937;">{html.escape(article.get("matched_product", "—"))}</a></td>'
+            f'{td}">{bag}#1d4ed8;">{baslik}</a>{f"<br>{cve}" if cve else ""}</td>'
+            f'{td}white-space:nowrap;">{bag}{renk};font-weight:bold;text-decoration:none;">{onem}</a></td></tr>')
+
+    tum = {c for a, _ in haberler for c in cveleri(a)}
+    acil = len(kritik_cveler(list(tum), puanlar))
+    sayi = f" ({len(tum)} CVE{f', {acil} acil' if acil else ''})" if tum else ""
+    return (
+        f'<h2 style="margin:0 0 8px;font-size:18px;">Zafiyetler{sayi}</h2>'
+        '<table width="100%" cellpadding="8" cellspacing="0" style="margin:0 0 28px;font-size:13px;">'
+        '<tr style="background:#eef1f5;"><th align="left">Ürün</th><th align="left">Zafiyet</th><th align="left">Önem</th></tr>'
+        + "".join(satirlar) + "</table>")
+
+
+def _haber_tarihi(article: dict) -> str:
+    """'26 Aralık 2026, 17:01' (Türkiye saati); okunamazsa kaynaktaki metin."""
+    ham = str(article.get("pubDate") or "Bilinmiyor")
+    dt = article.get("parsed_date") or parse_date(ham)
+    if dt is None:
+        return ham
+    dt = dt.astimezone(_TURKIYE)
+    gun = turkish_date(dt).split(",")[0]
+    return f"{gun}, {dt:%H:%M}" if ":" in ham else gun
 
 
 def render_briefing_block(article: dict, analiz: dict, img_cid: str | None,
-                          cveler: list[str] | None = None) -> str:
+                          cveler: list[str] | None = None,
+                          puanlar: dict[str, float] | None = None) -> str:
     """Bir makalenin analizinden HTML brifing bloğu üret.
 
     Modelden gelen HER alan html.escape()'ten geçer — model çıktısı hiçbir
@@ -2131,23 +2257,34 @@ def render_briefing_block(article: dict, analiz: dict, img_cid: str | None,
         gorsel = (
             f'<img src="cid:{html.escape(img_cid)}" '
             f'alt="{baslik}" '
-            'style="max-width:100%;height:auto;border-radius:4px;margin:8px 0;">'
+            'width="640" style="display:block;max-width:100%;height:auto;margin:0 0 12px;">'
         )
 
-    return f"""<div style="margin-bottom:24px;padding:16px;border-left:4px solid {renk};background:#f9f9f9;font-family:Arial,sans-serif;">
-  <h3 style="margin:0 0 8px 0;color:{renk};">[{html.escape(severite)}] {baslik}</h3>
+    acil = kritik_cveler(cveler, puanlar or {})
+    etiket = f"Önem: {html.escape(severite)}"
+    if acil:
+        renk = SEVERITE_RENK["YÜKSEK"]
+        etiket = (f'<span style="background:{renk};color:#ffffff;padding:3px 8px;">'
+                  f'⚠️ ACİL · CVSS {puanlar[acil[0]]:.1f}</span>')
+
+    oneri = f"<br>{alan('oneri')}" if analiz.get("oneri") else ""
+
+    def satir(ad: str, deger: str) -> str:
+        return f'<p style="margin:0 0 6px;"><strong>{ad}:</strong> {deger}</p>'
+
+    return f"""<a name="{_capa(article)}"></a>
+<div style="margin:0 0 24px;padding:16px;border:1px solid #d9dee6;border-left:4px solid {renk};">
+  <p style="margin:0 0 8px;font-size:12px;font-weight:bold;color:{renk};">{etiket}</p>
+  <h3 style="margin:0 0 10px;font-size:18px;line-height:1.35;">{baslik}</h3>
   {gorsel}
-  <p><strong>📅 Haber Tarihi:</strong> {html.escape(str(article.get('pubDate', 'Bilinmiyor')))}</p>
-  <p><strong>💾 Eşleşen Ürün:</strong> {html.escape(str(article.get('matched_product', '—')))}</p>{_cve_satiri(cveler)}
-  <p><strong>🔴 Etkilenen Sürümler:</strong> {alan('etkilenen_surumler')}</p>
-  <p><strong>🟢 Yamalı Sürümler:</strong> {alan('yamali_surumler')}</p>
-  <p><strong>🎯 Etkilenen:</strong> {alan('etkilenen_kapsam')}</p>
-  <p><strong>📝 Özet:</strong> {ozet}</p>
-  <p><strong>🛡️ Aksiyon:</strong> {alan('aksiyon', 'Güncellemeleri takip et.')}</p>
-  <p><strong>💡 Öneri:</strong> {alan('oneri', '—')}</p>
-  <p style="margin:16px 0 0;text-align:center;">
-    <a href="{html.escape(article.get('link', '#'))}" style="display:inline-block;padding:10px 22px;background:#1a1a2e;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:bold;font-size:13px;">Habere Git →</a>
-  </p>
+  <p style="margin:0 0 12px;">{ozet}</p>
+  <p style="margin:0 0 14px;padding:10px 12px;background:#e8eefb;"><strong>🛡️ Aksiyon:</strong> {alan('aksiyon', 'Güncellemeleri takip et.')}{oneri}</p>
+  {satir('📅 Haber Tarihi', html.escape(_haber_tarihi(article)))}
+  {satir('💾 Eşleşen Ürün', html.escape(str(article.get('matched_product', '—'))))}{_cve_satiri(cveler, puanlar)}
+  {satir('🔴 Etkilenen Sürümler', alan('etkilenen_surumler'))}
+  {satir('🟢 Yamalı Sürümler', alan('yamali_surumler'))}
+  {satir('🎯 Etkilenen', alan('etkilenen_kapsam'))}
+  <p style="margin:14px 0 0;"><a href="{html.escape(article.get('link', '#'))}" style="display:inline-block;padding:10px 18px;background:#14213d;color:#ffffff;text-decoration:none;font-weight:bold;">Habere git →</a></p>
 </div>"""
 
 
@@ -2158,10 +2295,12 @@ def render_briefing_block(article: dict, analiz: dict, img_cid: str | None,
 _SEVERITE_SIRASI = {"YÜKSEK": 0, "ORTA": 1, "DÜŞÜK": 2}
 
 
-def build_overflow_html(overflow_articles: list[dict]) -> str:
+def build_overflow_html(overflow_articles: list[dict],
+                        cve_listesi: dict[str, list[str]] | None = None,
+                        puanlar: dict[str, float] | None = None) -> str:
     """Gemini kapsamı dışında kalan makaleler için basit HTML tablo oluştur.
 
-    Bu makaleler analiz edilmez ama e-postanın sonunda başlık+link+ürün
+    Bu makaleler analiz edilmez ama e-postanın sonunda başlık+link+CVE+ürün
     olarak listelenir → istihbarat kaybı önlenir.
     """
     if not overflow_articles:
@@ -2172,9 +2311,12 @@ def build_overflow_html(overflow_articles: list[dict]) -> str:
         title_escaped = html.escape(a.get("title", "Başlıksız"))
         link = html.escape(a.get("link", "#"))
         product = html.escape(a.get("matched_product", "—"))
+        cveler = (cve_listesi or {}).get(a.get("link", ""))
         rows.append(
             OVERFLOW_ROW.replace("{title}", title_escaped)
+            .replace("{cve}", f"<br>{_cve_metni(cveler, puanlar or {})}" if cveler else "")
             .replace("{link}", link)
+            .replace("{capa}", _capa(a))
             .replace("{product}", product)
         )
     return (
@@ -2216,7 +2358,7 @@ def process_image(url: str, article_link: str) -> bytes | None:
 def _process_image_indir(url: str, full_url: str) -> bytes | None:
     """process_image'ın önbelleksiz indirme/işleme gövdesi.
 
-    Güvenlik zinciri: SSRF (istek öncesi + redirect sonrası) → SVG reddi →
+    Güvenlik zinciri: SSRF (her yönlendirmede, bkz. _GuvenliAdapter) → SVG reddi →
     boyut tavanı → magic byte doğrulaması → Pillow ile yeniden boyutlandırma.
     Herhangi bir adım başarısız olursa None döner; brifing etkilenmez.
     """
@@ -2224,17 +2366,7 @@ def _process_image_indir(url: str, full_url: str) -> bytes | None:
         if not full_url.startswith(("http://", "https://")):
             return None
 
-        if _ssrf_kontrol(full_url, "image pre-request"):
-            return None
-
-        session = requests.Session()
-        session.max_redirects = 3
-        # stream=True: tamamını belleğe almadan boyut tavanını uygulayabilmek için
-        resp = session.get(full_url, headers=_REQUEST_HEADERS, timeout=IMAGE_FETCH_TIMEOUT, stream=True)
-        resp.raise_for_status()
-
-        if _ssrf_kontrol(resp.url, "image post-redirect"):
-            return None
+        resp, data = _guvenli_indir(full_url, IMAGE_FETCH_TIMEOUT, MAX_DOWNLOAD_BYTES)
 
         # SVG reddi — script taşıyabilir
         content_type = resp.headers.get("Content-Type", "").lower()
@@ -2242,16 +2374,9 @@ def _process_image_indir(url: str, full_url: str) -> bytes | None:
             log.warning("SVG rejected: %s", full_url)
             return None
 
-        chunks = []
-        downloaded = 0
-        for chunk in resp.iter_content(chunk_size=8192):
-            if chunk:
-                chunks.append(chunk)
-                downloaded += len(chunk)
-                if downloaded > MAX_DOWNLOAD_BYTES:
-                    log.warning("Image exceeded MAX_DOWNLOAD_BYTES: %s", full_url)
-                    return None
-        data = b"".join(chunks)
+        if len(data) > MAX_DOWNLOAD_BYTES:
+            log.warning("Image exceeded MAX_DOWNLOAD_BYTES: %s", full_url)
+            return None
         if not data:
             return None
 
@@ -2266,12 +2391,6 @@ def _process_image_indir(url: str, full_url: str) -> bytes | None:
             return None
 
         with Image.open(BytesIO(data)) as img:
-            # Sadece hedeften büyükse küçült (küçük görseller büyütülmez)
-            if img.width > IMAGE_TARGET_WIDTH:
-                ratio = IMAGE_TARGET_WIDTH / img.width
-                new_height = int(img.height * ratio)
-                img = img.resize((IMAGE_TARGET_WIDTH, new_height), Image.Resampling.LANCZOS)
-
             # Şeffaflık varsa beyaz zemine yerleştir, JPEG için RGB'ye çevir
             if img.mode in ('RGBA', 'LA') or (img.mode == 'P' and 'transparency' in img.info):
                 bg = Image.new('RGB', img.size, (255, 255, 255))
@@ -2281,6 +2400,15 @@ def _process_image_indir(url: str, full_url: str) -> bytes | None:
                 img = bg
             elif img.mode != 'RGB':
                 img = img.convert('RGB')
+
+            # Kırpmadan sığdır (logo ve yazılar kesilmesin), boşluğu zeminle doldur.
+            # Küçük görsel en fazla 2 kat büyür, yoksa bulanıklaşır.
+            olcek = min(IMAGE_SIZE[0] / img.width, IMAGE_SIZE[1] / img.height, 2)
+            img = img.resize((max(1, round(img.width * olcek)), max(1, round(img.height * olcek))),
+                             Image.Resampling.LANCZOS)
+            tuval = Image.new('RGB', IMAGE_SIZE, IMAGE_BACKGROUND)
+            tuval.paste(img, ((IMAGE_SIZE[0] - img.width) // 2, (IMAGE_SIZE[1] - img.height) // 2))
+            img = tuval
 
             out = BytesIO()
             img.save(out, format="JPEG", quality=IMAGE_JPEG_QUALITY, optimize=True)
@@ -2353,7 +2481,7 @@ def send_email(subject: str, html_body: str,
     # smtplib alt katmanda daha belirsiz bir hatayla patlar.
     gecersiz = [a for a in recipients if "@" not in a]
     if gecersiz:
-        raise RuntimeError(f"EMAIL_TO içinde geçersiz adres(ler): {gecersiz}")
+        raise RuntimeError(f"EMAIL_TO içinde {len(gecersiz)} geçersiz adres var")
 
     if images:
         msg = MIMEMultipart("related")
@@ -2377,7 +2505,6 @@ def send_email(subject: str, html_body: str,
 
     # Güvenli SSL bağlamı (sertifika doğrulama açık)
     context = ssl.create_default_context()
-    son_hata: Exception | None = None
     for deneme in range(1, SMTP_SEND_MAX_ATTEMPTS + 1):
         try:
             with smtplib.SMTP(smtp_server, smtp_port, timeout=SMTP_TIMEOUT_SEC) as server:
@@ -2387,12 +2514,13 @@ def send_email(subject: str, html_body: str,
                 server.login(username, password)
                 # sendmail() liste bekler — tek string verirsen Gmail reddeder
                 server.sendmail(email_from, recipients, msg.as_string())
-            log.info("Email sent to %s", ", ".join(recipients))
+            # Adres yazılmaz: Actions logları public, maskeleme tekil adresi yakalamıyor
+            log.info("Email sent to %d recipient(s)", len(recipients))
             return
         except Exception as exc:
-            son_hata = exc
-            log.warning("SMTP gönderim denemesi %d/%d başarısız: %s",
-                        deneme, SMTP_SEND_MAX_ATTEMPTS, exc)
+            # exc metni alıcı adresi içerebilir — yalnız tür ve SMTP kodu
+            log.warning("SMTP gönderim denemesi %d/%d başarısız: %s %s", deneme,
+                        SMTP_SEND_MAX_ATTEMPTS, type(exc).__name__, getattr(exc, "smtp_code", ""))
             if deneme < SMTP_SEND_MAX_ATTEMPTS:
                 time.sleep(SMTP_RETRY_DELAY_SEC)
 
@@ -2405,7 +2533,7 @@ def send_email(subject: str, html_body: str,
     )
     raise RuntimeError(
         f"SMTP gönderimi {SMTP_SEND_MAX_ATTEMPTS} denemede de başarısız"
-    ) from son_hata
+    )
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -2465,8 +2593,9 @@ def main() -> None:
         bodies, og_images = fetch_article_bodies(sayfa_gereken)
 
         # Haber metni sürüm bilgisi için çoğu zaman yetersiz (bkz. fetch_cve_context
-        # yorumu) — CVE'lerin resmi kayıtlarından yetkili sürüm verisini topla
-        cve_baglamlari, makale_cve_listesi = fetch_cve_context(top_matches, bodies)
+        # yorumu) — CVE'lerin resmi kayıtlarından yetkili sürüm verisini
+        # ve CVSS puanlarını topla. Limit üstü haberler de dahil: CVE'leri listelenir
+        cve_baglamlari, makale_cve_listesi, puanlar = fetch_cve_context(matched, bodies)
 
         # Görsel adayları: RSS'ten gelen veya makale sayfasının og:image'i
         image_tasks = []
@@ -2506,13 +2635,20 @@ def main() -> None:
 
         # Ürünle ilgisiz bulunan makaleler ATILMAZ — taşma tablosuna düşürülür
         # ("hiçbir istihbarat kaybolmaz" ilkesiyle tutarlı)
+        analizsiz = overflow_matches  # ilgisizler eklenmeden önce: bunların CVE'leri geçerli
         analizler, overflow_matches = filter_irrelevant_analyses(
             analizler, top_matches, overflow_matches)
 
-        # En kritik haber en üstte: severite, eşitlikte öncelik puanı
+        def haber_cveleri(index: int) -> list[str]:
+            return makale_cve_listesi.get(top_matches[index].get("link", ""), [])
+
+        acil_haberler = {i for i in analizler if kritik_cveler(haber_cveleri(i), puanlar)}
+
+        # Önce acil haberler (CVSS >= 9.0), sonra severite, eşitlikte öncelik puanı
         sirali = sorted(
             analizler.items(),
             key=lambda kv: (
+                kv[0] not in acil_haberler,
                 _SEVERITE_SIRASI.get(kv[1].get("severite"), 3),
                 -top_matches[kv[0]].get("priority_score", 0),
             ),
@@ -2548,34 +2684,48 @@ def main() -> None:
         # placeholder'ın kendi boyutu gerçek makale görsellerinin
         # MAX_TOTAL_IMAGE_BYTES bütçesini çalardı VE bütçe-aşımı senaryosunu
         # kaçırırdı.
-        cid_map, placeholder_images = assign_placeholder_images(sirali, cid_map)
+        cid_map, placeholder_images = assign_placeholder_images(
+            # ACİL etiketli blok kırmızıdır; görseli de YÜKSEK seviyesinden gelir
+            [(i, {**a, "severite": "YÜKSEK"} if i in acil_haberler else a) for i, a in sirali],
+            cid_map)
         final_images.extend(placeholder_images)
 
         # Brifing HTML'ini KOD üretir (model sadece veri döndürdü)
         briefing_html = "".join(
             render_briefing_block(
-                top_matches[index], analiz, cid_map.get(index),
-                makale_cve_listesi.get(top_matches[index].get("link", "")))
+                top_matches[index], analiz, cid_map.get(index), haber_cveleri(index), puanlar)
             for index, analiz in sirali
         )
 
-        # Taşma bölümünü ekle (analiz edilemeyenler + limit üstü makaleler)
-        full_content = briefing_html + build_overflow_html(overflow_matches)
+        # Tablo: brifingdeki haberler + analiz edilemeyip CVE içerenler (ilgisizler hariç)
+        tablo_haberleri = [(top_matches[i], a) for i, a in sirali] + [
+            (a, None) for a in analizsiz if makale_cve_listesi.get(a.get("link", ""))]
+        acil = kritik_cveler(
+            list({c for a, _ in tablo_haberleri for c in makale_cve_listesi.get(a.get("link", ""), [])}),
+            puanlar)
+        full_content = (
+            build_tablo_html(tablo_haberleri, makale_cve_listesi, puanlar)
+            + briefing_html
+            + build_overflow_html(overflow_matches, makale_cve_listesi, puanlar))
 
         # E-posta gövdesini oluştur ve gönder
-        email_body = EMAIL_TEMPLATE.replace("{date}", today).replace("{content}", full_content)
+        ozet = f"{len(acil)} acil CVE, {len(sirali)} haber" if acil else f"{len(sirali)} haber"
+        email_body = (EMAIL_TEMPLATE.replace("{date}", today).replace("{preheader}", ozet)
+                      .replace("{content}", full_content))
         if DRY_RUN:
             _write_dry_run_preview(email_body)
         else:
             send_email(
-                subject=f"🛡️ CTI Tehdit Brifing — {today}",
+                subject=(f"⚠️ {len(acil)} acil CVE — CTI Tehdit Brifingi — {today}" if acil
+                         else f"🛡️ CTI Tehdit Brifingi — {today}"),
                 html_body=email_body,
                 images=final_images
             )
             log.info("Threat briefing sent successfully.")
     else:
         # Eşleşme yoksa "tehdit yok" bildirimi gönder
-        email_body = EMAIL_TEMPLATE.replace("{date}", today).replace("{content}", NO_THREATS_CONTENT)
+        email_body = (EMAIL_TEMPLATE.replace("{date}", today).replace("{preheader}", "Eşleşen tehdit yok")
+                      .replace("{content}", NO_THREATS_CONTENT))
         if DRY_RUN:
             _write_dry_run_preview(email_body)
         else:

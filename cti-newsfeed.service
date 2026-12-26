@@ -40,8 +40,9 @@ MemorySwapMax=0
 CPUQuota=80%
 # Process/thread sayisi limiti
 TasksMax=32
-# 10 dakikada bitmezse durdur (normalde ~1 dk surer)
-TimeoutStartSec=600
+# 30 dakikada bitmezse durdur. Script ici Gemini butcesi tek basina 15 dk:
+# 10 dk'lik eski sinir yogun gunlerde maili gondermeden sureci olduruyordu.
+TimeoutStartSec=1800
 
 # ── Dosya sistemi izolasyonu ─────────────────────────
 # Tum dosya sistemini sadece okunabilir yap
