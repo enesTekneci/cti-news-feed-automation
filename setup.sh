@@ -67,6 +67,8 @@ mkdir -p "${INSTALL_DIR}/logs"
 # Ana Python scripti ve bagimlilik listesi
 cp "${SCRIPT_DIR}/cti_automation.py" "${INSTALL_DIR}/"
 cp "${SCRIPT_DIR}/requirements.txt"  "${INSTALL_DIR}/"
+# Gorselsiz haberlerde kullanilan yedek gorseller
+cp -R "${SCRIPT_DIR}/assets" "${INSTALL_DIR}/"
 
 # .env dosyasi yoksa ornek sablonundan olustur (kullanici elle duzenleyecek)
 if [ ! -f "${INSTALL_DIR}/.env" ]; then

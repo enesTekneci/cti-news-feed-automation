@@ -1,6 +1,8 @@
-# Pinned versions for supply-chain safety (tested 2026-05-16)
+# Pinned versions for supply-chain safety (tested 2026-12-26)
 feedparser==6.0.12
 google-genai==2.2.0
 python-dotenv==1.2.2
 requests==2.34.1
-Pillow==12.3.0
+# 12.x'te bilinen açıklar var; 13 Python 3.11+ ister (Ubuntu 22.04'te 3.10 var)
+Pillow==13.0.0; python_version >= "3.11"
+Pillow==12.3.0; python_version < "3.11"

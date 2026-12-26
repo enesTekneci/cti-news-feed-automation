@@ -49,7 +49,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Dry run: mail GONDERME, sadece onizlemeyi artifact olarak uret"
+        description: "Dry run: mail GONDERME, sadece akisi test et"
         type: boolean
         default: false
       force_send:
@@ -66,14 +66,14 @@ concurrency:
 permissions:
   contents: read
 
-# Dedup adiminin "gercek gonderim miydi" tespiti, "Dry run onizlemesini
-# yukle" adiminin basarili/skipped olmasina bakarak calisir (asagidaki
+# Dedup adiminin "gercek gonderim miydi" tespiti, "Dry run
+# tamamlandi" adiminin basarili/skipped olmasina bakarak calisir (asagidaki
 # "Bugun zaten basariyla gonderildi mi kontrol et" adimindaki jq sorgusu).
 # Adim adi ile bu sorgu arasinda yapisal bir bag olmadigi icin (biri
 # yeniden adlandirilirsa dedup sessizce bozulur) TEK kaynaktan tanimlanir:
 # hem step name'i hem jq sorgusu bu degiskeni okur.
 env:
-  DRY_RUN_STEP_NAME: "Dry run onizlemesini yukle"
+  DRY_RUN_STEP_NAME: "Dry run tamamlandi"
 
 jobs:
   # ── Ana is: brifingi uret ve mail at ────────────────────────────────────
@@ -113,7 +113,7 @@ jobs:
           # "Gerçek gönderim" tanımı (bkz. CONTEXT.md): schedule-tetikli her
           # başarılı çalışma her zaman gerçektir (schedule'da dry_run hiç
           # yok). workflow_dispatch için ise, dry-run'lar başarıyla bittiğinde
-          # "Dry run onizlemesini yukle" adımını çalıştırır (gerçek gönderimde
+          # "Dry run tamamlandi" adımını çalıştırır (gerçek gönderimde
           # bu adım "skipped" kalır) -- bu yüzden o adımın sonucuna bakarak
           # ayırt ediyoruz, inputs'u geriye dönük sorgulayamadığımız için.
           bugun=$(date -u +%F)
@@ -188,23 +188,21 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run || 'false' }}
         run: python cti_automation.py
 
-      # Dry run onizlemesini indirilebilir yap (mail atilmadi, HTML burada)
+      # Brifing HTML'i BILEREK yuklenmez: repo public, icindeki urun adlari
+      # gizli tutulan envanteri ifsa eder. Bu adim yalnizca isarettir; dedup
+      # kontrolu dry run'i gercek gonderimden bununla ayirt eder.
       - name: ${{ env.DRY_RUN_STEP_NAME }}
         if: ${{ inputs.dry_run }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: dry-run-preview-${{ github.run_id }}
-          path: logs/dry_run_preview.html
-          retention-days: 7
-          if-no-files-found: warn
+        run: echo "::notice::Dry run basarili, mail gonderilmedi. HTML onizlemesi icin yerelde DRY_RUN=true ile calistirin."
 
-      # Hata olursa uygulama logunu indirilebilir yap (teshis icin)
+      # Hata olursa yalnizca uygulama logunu yukle (logs/ klasorunun tamamini
+      # degil: failed_send_preview.html brifingin kendisidir)
       - name: Hata durumunda logu yukle
         if: failure()
         uses: actions/upload-artifact@v7
         with:
           name: cti-log-${{ github.run_id }}
-          path: logs/
+          path: logs/cti_automation.log
           retention-days: 7
           if-no-files-found: ignore
 

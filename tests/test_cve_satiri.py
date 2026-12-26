@@ -87,19 +87,19 @@ def test_render_entegrasyon():
 # ── fetch_cve_context sözleşmesi (ağsız: fetch_cve_record sahte) ──
 def test_fetch_cve_context_tuple_dondurur():
     orij = cti.fetch_cve_record
-    cti.fetch_cve_record = lambda cve: "SÜRÜM VERİSİ"
+    cti.fetch_cve_record = lambda cve: ("SÜRÜM VERİSİ", 9.8)
     try:
         makaleler = [{"title": "CVE-2026-1111 açığı", "link": "l1", "rss_metni": ""},
                      {"title": "CVE yok burada", "link": "l2", "rss_metni": ""}]
-        baglamlar, cve_listesi = cti.fetch_cve_context(makaleler, {})
-        kontrol("iki değer döner (bağlamlar, cve listesi)",
+        baglamlar, cve_listesi, _ = cti.fetch_cve_context(makaleler, {})
+        kontrol("bağlamlar ve cve listesi döner",
                 isinstance(baglamlar, dict) and isinstance(cve_listesi, dict))
         kontrol("CVE'li makale listede", cve_listesi.get("l1") == ["CVE-2026-1111"])
         kontrol("CVE'siz makale listede YOK", "l2" not in cve_listesi)
 
-        bos_b, bos_l = cti.fetch_cve_context([{"title": "hiç CVE yok", "link": "l3"}], {})
-        kontrol("hiç CVE yoksa da iki değer döner (çökmez)",
-                bos_b == {} and bos_l == {})
+        bos_b, bos_l, bos_p = cti.fetch_cve_context([{"title": "hiç CVE yok", "link": "l3"}], {})
+        kontrol("hiç CVE yoksa da üç boş değer döner (çökmez)",
+                bos_b == {} and bos_l == {} and bos_p == {})
     finally:
         cti.fetch_cve_record = orij
 
