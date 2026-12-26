@@ -91,31 +91,49 @@ CVE_LISTESI = {
 PUANLAR = {"CVE-2026-2001": 8.9, "CVE-2026-2002": 9.0, "CVE-2026-2003": 5.5, "CVE-2026-2004": 9.8}
 
 
-def test_cve_bolumu():
-    h = cti.build_cve_html(HABERLER, CVE_LISTESI, PUANLAR)
-    acil, diger = h.split("Diğer CVE")
-    kontrol("9.0 ve üzeri ACİL panelinde", "ACİL" in acil and "CVE-2026-2002" in acil and "CVE-2026-2004" in acil)
-    kontrol("8.9 ACİL panelinde DEĞİL", "CVE-2026-2001" not in acil and "CVE-2026-2001" in diger)
-    kontrol("en yüksek puan önce", acil.index("CVE-2026-2004") < acil.index("CVE-2026-2002")
-            and diger.index("CVE-2026-2001") < diger.index("CVE-2026-2003"))
-    kontrol("iki haberde geçen CVE bir kez listelenir", h.count(">CVE-2026-2002<") == 1)
-    kontrol("puanı bilinmeyen CVE gizlenmez", "Puan yok" in diger and "CVE-2026-2005" in diger)
-    kontrol("haber başlığı escape edilir", "FortiOS &lt;açığı&gt;" in h and "<açığı>" not in h)
+def test_zafiyet_tablosu():
+    analiz = {"baslik": "Fortinet açığı", "severite": "ORTA"}
+    h = cti.build_tablo_html([(HABERLER[0], analiz), (HABERLER[1], None)], CVE_LISTESI, PUANLAR)
+    satirlar = h.split("<tr")[2:]
+    kontrol("her haber bir satır", len(satirlar) == 2, str(len(satirlar)))
+    kontrol("satırda ürün, zafiyet ve önem var",
+            all(x in satirlar[0] for x in ("fortigate", "Fortinet açığı", "CVE-2026-2002 (9.0)", "Acil")))
+    kontrol("analizsiz haber kaynak başlığıyla yazılır", "Ubuntu bülteni" in satirlar[1])
 
-    sakin = cti.build_cve_html(HABERLER[:1], CVE_LISTESI, {"CVE-2026-2001": 8.9})
-    kontrol("kritik CVE yoksa ACİL paneli yok", "ACİL" not in sakin and "CVE-2026-2001" in sakin)
-    kontrol("hiç CVE yoksa bölüm yok", cti.build_cve_html(HABERLER, {}, {}) == "")
+    def onem(analiz, puan):
+        cveler = {HABERLER[0]["link"]: ["CVE-2026-2001"]}
+        return cti.build_tablo_html([(HABERLER[0], analiz)], cveler, {"CVE-2026-2001": puan} if puan else {})
+    kontrol("9.0 altında analizin önem derecesi yazar", "Orta" in onem(analiz, 8.9) and "Acil" not in onem(analiz, 8.9))
+    kontrol("analiz yoksa önem CVSS aralığından gelir",
+            "Yüksek" in onem(None, 7.0) and "Orta" in onem(None, 6.9) and "Düşük" in onem(None, 3.9))
+    kontrol("ikisi de yoksa 'Puan yok'", "Puan yok" in onem(None, None))
+    sirali = cti.build_tablo_html([(HABERLER[1], None), (HABERLER[0], analiz)],
+                                  {HABERLER[0]["link"]: ["CVE-2026-2002"]}, PUANLAR)
+    kontrol("acil satır en üstte", sirali.index("Fortinet açığı") < sirali.index("Ubuntu bülteni"))
+    kontrol("haber yoksa tablo yok", cti.build_tablo_html([], {}, {}) == "")
 
 
 def test_haber_blogu():
-    analiz = {"baslik": "Başlık", "severite": "ORTA"}
+    analiz = {"baslik": "Başlık", "severite": "ORTA", "yamali_surumler": "2.0",
+              "etkilenen_surumler": "Belirtilmemiş — kaynağı kontrol edin", "aksiyon": "Güncellemeleri takip et."}
     cveler = ["CVE-2026-2003", "CVE-2026-2004"]
     h = cti.render_briefing_block(HABERLER[1], analiz, None, cveler, PUANLAR)
-    kontrol("kritik CVE'li haber ACİL etiketi ve en yüksek puanı taşır", "ACİL · CVSS 9.8" in h)
+    kontrol("acil haberde yalnızca ACİL etiketi var, önem yazısı yok", "ACİL · CVSS 9.8" in h and "Önem:" not in h)
     kontrol("CVE satırında puan yazar, yüksek olan önce",
-            h.index("CVE-2026-2004 (9.8)") < h.index("CVE-2026-2003 (5.5)"))
-    kontrol("kritik CVE yoksa ACİL etiketi yok",
-            "ACİL" not in cti.render_briefing_block(HABERLER[1], analiz, None, cveler[:1], PUANLAR))
+            h.index("CVE-2026-2004</a> (9.8)") < h.index("CVE-2026-2003</a> (5.5)"))
+    kontrol("CVE'ler CVE.org kaydına bağlanır", "https://www.cve.org/CVERecord?id=CVE-2026-2004" in h)
+    kontrol("tüm alanlar her haberde başlığıyla yazılır",
+            all(f"<strong>{x}:</strong>" in h for x in (
+                "🛡️ Aksiyon", "📅 Haber Tarihi", "💾 Eşleşen Ürün", "🔖 CVE (CVSS)",
+                "🔴 Etkilenen Sürümler", "🟢 Yamalı Sürümler", "🎯 Etkilenen")))
+    kutu = cti.render_briefing_block(HABERLER[1], {**analiz, "oneri": "Modülü <kapat>."}, None)
+    kutu = kutu[kutu.index("🛡️ Aksiyon"):kutu.index("📅 Haber Tarihi")]
+    kontrol("öneri Aksiyon kutusunda, aksiyonun altında",
+            kutu.index("Güncellemeleri takip et.") < kutu.index("<br>Modülü &lt;kapat&gt;.") and "Öneri" not in kutu)
+    kontrol("öneri yoksa kutuda boş satır kalmaz", "<br>" not in h[h.index("🛡️ Aksiyon"):h.index("📅 Haber Tarihi")])
+    kontrol("bilinmeyen bilgi gizlenmez", "Belirtilmemiş" in h and "Güncellemeleri takip et." in h)
+    kontrol("kritik CVE yoksa önem derecesi yazar",
+            ">Önem: ORTA</p>" in cti.render_briefing_block(HABERLER[1], analiz, None, cveler[:1], PUANLAR))
 
 
 cti.requests.get = sahte_get

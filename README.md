@@ -3,9 +3,8 @@
 Guvenlik haber kaynaklarini tarar, urun envanterinizle eslestirir, Gemini ile analiz eder ve Turkce bir tehdit brifingini e-postayla gonderir.
 
 E-postada:
-- **ACIL paneli:** CVSS 9.0 ve uzeri CVE'ler en ustte; konu satirinda sayilari yazar.
-- **Tum CVE'ler:** CVE.org kaydindaki CVSS puaniyla. Puani henuz olmayanlar "Puan yok" olarak listelenir.
-- **Haber analizleri:** ozet, aksiyon, etkilenen ve yamali surumler.
+- **Zafiyet tablosu:** En ustte urun, zafiyet ve onem derecesi. Satira tiklayinca maildeki ilgili habere iner (bazi mobil uygulamalar mail ici baglantiyi desteklemez). CVSS 9.0 ve uzeri "Acil" sayilir ve sayisi konu satirinda yazar.
+- **Haber analizleri:** ozet, aksiyon, etkilenen ve yamali surumler, CVE.org'daki CVSS puanlariyla tum CVE'ler.
 
 CVE'ler haber metninden alinir: bir bultende gecen CVE, eslesen urununuzu dogrudan etkilemiyor olabilir.
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """CVE satırı testleri — makale_cveleri(), _cve_satiri(), render entegrasyonu.
 Ağsız, Gemini'siz, saf fonksiyonlar."""
+import re
 import sys
 from pathlib import Path
 
@@ -35,26 +36,27 @@ def test_makale_cveleri():
 
 
 # ── _cve_satiri: gösterim mantığı ──
+def duz(h):
+    return re.sub(r"<[^>]+>", "", h)
+
+
 def test_cve_satiri():
     kontrol("CVE yoksa satır hiç basılmaz (boş string)", cti._cve_satiri([]) == "")
     kontrol("None de boş string döndürür", cti._cve_satiri(None) == "")
 
     s = cti._cve_satiri(["CVE-2026-1111", "CVE-2026-2222"])
-    kontrol("CVE'ler virgülle yan yana yazılır", "CVE-2026-1111, CVE-2026-2222" in s)
-    kontrol("satır 'CVE:' etiketi taşıyor", "CVE:</strong>" in s)
+    kontrol("CVE'ler virgülle yan yana yazılır", "CVE-2026-1111, CVE-2026-2222" in duz(s))
+    kontrol("satır 'CVE (CVSS):' etiketi taşıyor", "CVE (CVSS):</strong>" in s)
     kontrol("az sayıda CVE'de 'daha' eki YOK", "tane daha" not in s)
 
     cok = [f"CVE-2026-{1000+i}" for i in range(20)]
-    s_cok = cti._cve_satiri(cok)
-    gosterilen = s_cok.count("CVE-2026-")
-    kontrol("limit uygulanır (MAX_CVE_IN_BRIEFING kadar gösterilir)",
-            gosterilen == cti.MAX_CVE_IN_BRIEFING, f"{gosterilen} gösterildi")
-    kontrol("kalan sayı doğru yazılır",
-            f"ve {20 - cti.MAX_CVE_IN_BRIEFING} tane daha" in s_cok)
+    kontrol("haberin içinde CVE'lerin tamamı yazılır", all(f">{c}<" in cti._cve_satiri(cok) for c in cok))
 
-    tam = [f"CVE-2026-{1000+i}" for i in range(cti.MAX_CVE_IN_BRIEFING)]
+    kisa = cti._cve_metni(cok, {}, cti.MAX_CVE_IN_TABLE)
+    kontrol("tabloda limit kadar CVE gösterilir", kisa.count("CVE-2026-") == cti.MAX_CVE_IN_TABLE, kisa)
+    kontrol("kalan sayı doğru yazılır", f"ve {20 - cti.MAX_CVE_IN_TABLE} tane daha" in kisa)
     kontrol("tam limitte 'daha' eki YOK (sınır kenarı)",
-            "tane daha" not in cti._cve_satiri(tam))
+            "tane daha" not in cti._cve_metni(cok[:cti.MAX_CVE_IN_TABLE], {}, cti.MAX_CVE_IN_TABLE))
 
     kontrol("zararlı içerik escape edilir",
             "&lt;script&gt;" in cti._cve_satiri(["<script>alert(1)</script>"]))
@@ -71,17 +73,17 @@ ANALIZ = {"baslik": "FortiOS'ta kritik açık", "severite": "YÜKSEK", "ozet": "
 def test_render_entegrasyon():
     h = cti.render_briefing_block(ARTICLE, ANALIZ, None, ["CVE-2026-1111", "CVE-2026-2222"])
     kontrol("brifing bloğunda CVE satırı görünüyor",
-            "🔖 CVE:" in h and "CVE-2026-1111, CVE-2026-2222" in h)
+            "CVE (CVSS):</strong>" in h and "CVE-2026-1111, CVE-2026-2222" in duz(h))
 
     h_yok = cti.render_briefing_block(ARTICLE, ANALIZ, None, [])
-    kontrol("CVE'siz makalede CVE satırı HİÇ yok", "🔖 CVE:" not in h_yok)
+    kontrol("CVE'siz makalede CVE satırı HİÇ yok", "CVE (CVSS):</strong>" not in h_yok)
 
     h_vars = cti.render_briefing_block(ARTICLE, ANALIZ, None)
     kontrol("cveler parametresi verilmezse (geriye uyumluluk) çökmez, satır yok",
-            "🔖 CVE:" not in h_vars and "FortiOS&#x27;ta kritik açık" in h_vars)
+            "CVE (CVSS):</strong>" not in h_vars and "FortiOS&#x27;ta kritik açık" in h_vars)
 
     kontrol("CVE satırı 'Eşleşen Ürün'den SONRA geliyor",
-            h.index("Eşleşen Ürün") < h.index("🔖 CVE:") < h.index("Etkilenen Sürümler"))
+            h.index("Eşleşen Ürün") < h.index("CVE (CVSS):</strong>") < h.index("Etkilenen Sürümler"))
 
 
 # ── fetch_cve_context sözleşmesi (ağsız: fetch_cve_record sahte) ──
