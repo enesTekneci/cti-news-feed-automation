@@ -123,17 +123,17 @@ def test_haber_blogu():
             h.index("CVE-2026-2004</a> (9.8)") < h.index("CVE-2026-2003</a> (5.5)"))
     kontrol("CVE'ler CVE.org kaydına bağlanır", "https://www.cve.org/CVERecord?id=CVE-2026-2004" in h)
     kontrol("tüm alanlar her haberde başlığıyla yazılır",
-            all(f"<strong>{x}:</strong>" in h for x in (
+            all(f">{x}:" in h for x in (
                 "🛡️ Aksiyon", "📅 Haber Tarihi", "💾 Eşleşen Ürün", "🔖 CVE (CVSS)",
                 "🔴 Etkilenen Sürümler", "🟢 Yamalı Sürümler", "🎯 Etkilenen")))
     kutu = cti.render_briefing_block(HABERLER[1], {**analiz, "oneri": "Modülü <kapat>."}, None)
-    kutu = kutu[kutu.index("🛡️ Aksiyon"):kutu.index("📅 Haber Tarihi")]
+    kutu = kutu[kutu.index("🛡️ Aksiyon"):kutu.index("🔴 Etkilenen Sürümler")]
     kontrol("öneri Aksiyon kutusunda, aksiyonun altında",
-            kutu.index("Güncellemeleri takip et.") < kutu.index("<br>Modülü &lt;kapat&gt;.") and "Öneri" not in kutu)
-    kontrol("öneri yoksa kutuda boş satır kalmaz", "<br>" not in h[h.index("🛡️ Aksiyon"):h.index("📅 Haber Tarihi")])
+            kutu.index("Güncellemeleri takip et.") < kutu.index("</b><br>Modülü &lt;kapat&gt;.") and "Öneri" not in kutu)
+    kontrol("öneri yoksa kutuda boş satır kalmaz", "<br>" not in h[h.index("🛡️ Aksiyon"):h.index("🔴 Etkilenen Sürümler")])
     kontrol("bilinmeyen bilgi gizlenmez", "Belirtilmemiş" in h and "Güncellemeleri takip et." in h)
     kontrol("kritik CVE yoksa önem derecesi yazar",
-            ">Önem: ORTA</p>" in cti.render_briefing_block(HABERLER[1], analiz, None, cveler[:1], PUANLAR))
+            ">Önem: ORTA</td>" in cti.render_briefing_block(HABERLER[1], analiz, None, cveler[:1], PUANLAR))
 
 
 cti.requests.get = sahte_get

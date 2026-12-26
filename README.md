@@ -3,7 +3,7 @@
 Guvenlik haber kaynaklarini tarar, urun envanterinizle eslestirir, Gemini ile analiz eder ve Turkce bir tehdit brifingini e-postayla gonderir.
 
 E-postada:
-- **Zafiyet tablosu:** En ustte urun, zafiyet ve onem derecesi. Satira tiklayinca maildeki ilgili habere iner (bazi mobil uygulamalar mail ici baglantiyi desteklemez). CVSS 9.0 ve uzeri "Acil" sayilir ve sayisi konu satirinda yazar.
+- **Zafiyet tablosu:** En ustte onem derecesi, zafiyet ve urun. Satira tiklayinca maildeki ilgili habere iner (bazi mobil uygulamalar mail ici baglantiyi desteklemez). CVSS 9.0 ve uzeri "Acil" sayilir ve sayisi konu satirinda yazar.
 - **Haber analizleri:** ozet, aksiyon, etkilenen ve yamali surumler, CVE.org'daki CVSS puanlariyla tum CVE'ler.
 
 CVE'ler haber metninden alinir: bir bultende gecen CVE, eslesen urununuzu dogrudan etkilemiyor olabilir.
@@ -21,7 +21,7 @@ DRY_RUN=true venv/bin/python cti_automation.py   # gercek veri, mail atmaz
 
 ## GitHub Actions
 
-`.github/workflows/cti-briefing.yml` brifingi calistirir; gereken secret'lar dosyanin basinda yazilidir. Zamanlayici su an kapali, workflow disaridan `workflow_dispatch` ile tetikleniyor. `tests.yml` her push ve PR'da testleri calistirir.
+`.github/workflows/cti-briefing.yml` brifingi calistirir; gereken secret'lar dosyanin basinda yazilidir. GitHub'in kendi zamanlayicisi kapali; workflow'u her gun 08:15'te (Istanbul) [cron-job.org](https://cron-job.org) GitHub API'si uzerinden (`workflow_dispatch`) tetikler. Mail gelmezse once oradaki gorevi ve kullandigi GitHub token'inin suresini kontrol et. `tests.yml` her push ve PR'da testleri calistirir.
 
 ---
 
