@@ -24,6 +24,7 @@ import logging.handlers              # RotatingFileHandler (log boyut sınırı)
 import smtplib                       # SMTP ile e-posta gönderme
 import socket                        # Alan adı çözme (SSRF kontrolü)
 import ssl                           # STARTTLS bağlantısı
+import textwrap                      # Kaynak özetini kısaltma
 import threading                     # Haber-başına analiz worker'ları
 import time                          # Hız sınırı / süre bütçesi
 import urllib.parse                  # URL resolve için
@@ -153,7 +154,7 @@ ANALYSIS_MODELS = (
     "gemini-3.5-flash",
     "gemini-2.5-flash",
 )
-# Yedek havuz — SADECE birincil havuzun kotası tükenip hâlâ analiz bekleyen
+# Yedek havuz — SADECE birincil havuzun kotası tükenip (ya da yoğun olup) analiz bekleyen
 # makale kaldığında devreye girer. "lite" modeller daha sığ analiz üretir,
 # bu yüzden normal günlerde hiç kullanılmazlar; amaçları, yoğun bir günde
 # (veya 503 fırtınasında retry'ler kotayı yakınca) haberlerin analizsiz
@@ -167,7 +168,7 @@ FALLBACK_MODELS = (
 )
 MODEL_RPM = 5                              # Ücretsiz katmanda model başına dakikalık istek
 _MODEL_MIN_INTERVAL = 60.0 / MODEL_RPM     # Aynı modelde iki istek arası asgari saniye
-# Bir makale en fazla kaç kez denenir. Sınırsız bırakılırsa, sürekli 503 alan
+# Bir makale bir havuzda en fazla kaç kez, her seferinde BAŞKA modelle denenir. Sınırsız bırakılırsa, sürekli 503 alan
 # TEK bir makale kuyrukta dönüp durur ve diğer makalelerin payına düşen günlük
 # kotayı yer (2026-09-10 dry-run'ında bir haber 6 kez denendi).
 MAX_ATTEMPTS_PER_ARTICLE = 3
@@ -176,7 +177,7 @@ MAX_ATTEMPTS_PER_ARTICLE = 3
 # ama asılı kalan bir isteğin tüm bütçeyi yemesine izin vermeyecek kadar dar.
 ARTICLE_TIMEOUT_MS = 120_000
 # Tüm fan-out'un toplam süre bütçesi (saniye). Bu süre dolduğunda kalan
-# makaleler analiz edilmeden taşma tablosuna düşer — brifing yine gider.
+# makaleler analizsiz, kaynak özetiyle gösterilir — brifing yine gider.
 # 30 dk'lık GitHub Actions job limitinin içinde rahatça kalır.
 ANALYSIS_TOTAL_BUDGET_SEC = 900
 
@@ -539,7 +540,8 @@ VENDOR_ALIASES = _load_json_env("VENDOR_ALIASES_JSON", "vendor alias eşleştirm
 
 # Önem etiketlerinin (zemin, yazı) renkleri; kontrast >= 4.5:1
 ACIL_RENK = ("#b3141d", "#ffffff")
-SEVERITE_RENK = {"YÜKSEK": ("#fbe3e1", "#9c1a14"), "ORTA": ("#fdebd3", "#8a3d00"), "DÜŞÜK": ("#dcf1e6", "#05603a")}
+SEVERITE_RENK = {"YÜKSEK": ("#fbe3e1", "#9c1a14"), "ORTA": ("#fdebd3", "#8a3d00"), "DÜŞÜK": ("#dcf1e6", "#05603a"),
+                 "PUAN YOK": ("#eceef3", "#565d73")}
 CVSS_KRITIK = 9.0  # CVSS "Critical" aralığının resmi alt sınırı
 
 # Gemini structured-output şeması. response_schema ile birlikte verildiğinde
@@ -1808,12 +1810,12 @@ def analyze_articles(articles: list[dict], bodies: dict[str, str],
     (MODEL_RPM) uyar. Modeller birbirinden bağımsız kotalara sahip olduğu için
     bu, global bir kilit/kuyruk gerektirmeden doğal bir hız sınırlaması sağlar.
 
-    İki aşamalı havuz: önce ANALYSIS_MODELS (yüksek kalite). Bunların günlük
-    kotası tükenip hâlâ analiz bekleyen makale kalırsa FALLBACK_MODELS devreye
-    girer — "biraz daha sığ analiz", "hiç analiz yok"tan iyidir.
+    İki aşamalı havuz: önce ANALYSIS_MODELS (yüksek kalite). Bunların kotası
+    tükendiği ya da hepsi yoğun olduğu için analizsiz makale kalırsa
+    FALLBACK_MODELS devreye girer — "biraz daha sığ analiz", "hiç analiz yok"tan iyidir.
 
-    Başarısız olan makale sonuçlara HİÇ girmez — çağıran onu taşma tablosuna
-    düşürür. Tek bir makalenin analizi patladığında brifingin tamamının
+    Başarısız olan makale sonuçlara HİÇ girmez — çağıran onu analizsiz_haber()
+    ile ana bölümde gösterir. Tek bir makalenin analizi patladığında brifingin tamamının
     düşmesi (eski tek-prompt mimarisinin kırılganlığı) artık imkânsız.
     """
     if not articles:
@@ -1821,7 +1823,9 @@ def analyze_articles(articles: list[dict], bodies: dict[str, str],
 
     pending = list(enumerate(articles))
     pending_lock = threading.Lock()
-    denemeler: dict[int, int] = {}           # makale indeksi → kaç kez denendi
+    denenen: dict[int, set[str]] = {}        # makale indeksi → deneyen modeller
+    suren: set[int] = set()                  # şu an bir modelde bekleyen makaleler
+    birakilan: list[tuple[int, dict]] = []   # bu havuzda deneme hakkı biten makaleler
     results: dict[int, dict] = {}
     results_lock = threading.Lock()
     deadline = time.monotonic() + ANALYSIS_TOTAL_BUDGET_SEC
@@ -1835,10 +1839,20 @@ def analyze_articles(articles: list[dict], bodies: dict[str, str],
             if permanent_error or time.monotonic() >= deadline:
                 return
             with pending_lock:
-                if not pending:
+                # Yoğun (503) modele aynı haberi tekrar sormak işe yaramaz: her deneme
+                # başka modele gider. Boşta kalan worker, süren istek varken kapanmaz;
+                # o istek başarısız olursa haberi devralır.
+                sira = next((k for k, (i, _) in enumerate(pending)
+                             if model not in denenen.get(i, ())), None)
+                if sira is None and not suren:
                     return
-                index, article = pending.pop(0)
-                denemeler[index] = denemeler.get(index, 0) + 1
+                if sira is not None:
+                    index, article = pending.pop(sira)
+                    denenen.setdefault(index, set()).add(model)
+                    suren.add(index)
+            if sira is None:
+                time.sleep(0.2)
+                continue
 
             # Bu modelin kendi hız sınırı — diğer worker'ları etkilemez
             bekle = _MODEL_MIN_INTERVAL - (time.monotonic() - son_istek)
@@ -1864,13 +1878,15 @@ def analyze_articles(articles: list[dict], bodies: dict[str, str],
                 # Kota hatası bu makalenin suçu değil — deneme hakkını geri ver,
                 # yoksa kotası dolan bir model makaleleri boş yere tüketir.
                 with pending_lock:
+                    suren.discard(index)
                     if kota_hatasi:
-                        denemeler[index] -= 1
-                    elif getattr(exc, "code", None) == 400:
-                        denemeler[index] = MAX_ATTEMPTS_PER_ARTICLE  # aynı istek yine reddedilir
-                    if denemeler[index] < MAX_ATTEMPTS_PER_ARTICLE:
+                        denenen[index].discard(model)
+                    reddedildi = not kota_hatasi and getattr(exc, "code", None) == 400
+                    if not reddedildi and len(denenen[index]) < MAX_ATTEMPTS_PER_ARTICLE:
                         pending.append((index, article))
                     else:
+                        if not reddedildi:  # 400: aynı istek yedek modelde de reddedilir
+                            birakilan.append((index, article))
                         log.warning("Makale analizi bırakıldı: %s",
                                     article.get("title", "")[:60])
                 if kota_hatasi:
@@ -1882,6 +1898,8 @@ def analyze_articles(articles: list[dict], bodies: dict[str, str],
 
             with results_lock:
                 results[index] = analiz
+            with pending_lock:
+                suren.discard(index)
 
     def havuzu_calistir(modeller: tuple[str, ...]) -> list[threading.Thread]:
         """Bir model havuzunu başlat, bütçe dolana/bitene kadar bekle.
@@ -1905,6 +1923,9 @@ def analyze_articles(articles: list[dict], bodies: dict[str, str],
         return hala_calisan
 
     canli_kalanlar = havuzu_calistir(ANALYSIS_MODELS)
+    if not canli_kalanlar:
+        pending.extend(birakilan)
+        denenen.clear()  # yedek havuzda yeni deneme hakkı
 
     # Yedek havuz SADECE birincil havuzun TÜM thread'leri gerçekten
     # bittiyse başlar — aksi halde sürüklenen bir ANALYSIS_MODELS thread'i
@@ -1925,7 +1946,7 @@ def analyze_articles(articles: list[dict], bodies: dict[str, str],
         ) from permanent_error[0]
 
     if len(results) < len(articles):
-        log.warning("%d/%d makale analiz edilemedi — taşma tablosuna düşecekler",
+        log.warning("%d/%d makale analiz edilemedi — kaynak özetiyle gösterilecekler",
                     len(articles) - len(results), len(articles))
 
     # Çıplak `results` referansı yerine kilit altında bir KOPYA döndürülür:
@@ -2011,11 +2032,12 @@ NO_THREATS_CONTENT = """\
   <p style="margin:0;">Son 24 saatteki haberlerde envanterinizdeki ürünlerle eşleşen bir tehdit veya güvenlik açığı bulunamadı.</p>
 </div>"""
 
-# Taşma tablosu — MAX_GEMINI_ARTICLES üzerindeki eşleşmeler için (Gemini analizi yok, sadece liste)
+# Ek liste — yalnızca MAX_GEMINI_ARTICLES sınırının altında kalan düşük öncelikli
+# haberler ile modelin ürünle ilgisiz bulduğu haberler
 OVERFLOW_HEADER = """\
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" bgcolor="#ffffff"><tr><td style="padding:22px 24px;">
 <h2 style="margin:0 0 4px;font-size:18px;">📋 Ek eşleşen haberler ({count})</h2>
-<p style="margin:0 0 14px;color:#565d73;">Envanterinizle eşleşti ancak ayrıntılı analiz edilmedi. Gerekirse elle inceleyin.</p>
+<p style="margin:0 0 14px;color:#565d73;">Daha düşük öncelikli veya ürününüzle doğrudan ilgili görünmeyen haberler.</p>
 <table width="100%" cellpadding="0" cellspacing="0" style="font-size:13px;">
 <tr style="color:#565d73;"><th align="left" style="padding:0 0 8px;font-weight:normal;">Haber</th><th align="left" style="padding:0 0 8px;font-weight:normal;">Ürün</th></tr>
 """
@@ -2089,7 +2111,7 @@ PLACEHOLDER_VARIANTS_PER_SEVERITY = 2
 # cid Content-ID header'ına gider — ASCII zorunlu, bu yüzden severite'nin
 # kendisi (Türkçe/aksanlı) değil bu slug kullanılır. Aynı slug dosya adının
 # da öneki (ör. "high_1.jpg") — bkz. _load_placeholder_image.
-_PLACEHOLDER_SEVERITE_SLUG = {"YÜKSEK": "high", "ORTA": "medium", "DÜŞÜK": "low"}
+_PLACEHOLDER_SEVERITE_SLUG = {"YÜKSEK": "high", "ORTA": "medium", "DÜŞÜK": "low", "PUAN YOK": "medium"}
 _PLACEHOLDER_DIR = Path(__file__).parent / "assets" / "placeholders"
 
 _placeholder_cache: dict[tuple[str, int], tuple[str, bytes]] = {}
@@ -2200,17 +2222,34 @@ def _cve_satiri(cveler: list[str] | None, puanlar: dict[str, float] | None = Non
     return _satir("🔖 CVE (CVSS)", _cve_metni(cveler, puanlar or {})) if cveler else ""
 
 
+def _cvss_severite(cveler: list[str], puanlar: dict[str, float]) -> str:
+    """Analizi olmayan haberin önemi: CVE'lerinin en yüksek CVSS puanından."""
+    puan = max((puanlar[c] for c in cveler if c in puanlar), default=None)
+    if puan is None:
+        return "PUAN YOK"
+    return "YÜKSEK" if puan >= 7 else "ORTA" if puan >= 4 else "DÜŞÜK"
+
+
+def analizsiz_haber(article: dict, cveler: list[str], puanlar: dict[str, float], cve_baglami: str = "") -> dict:
+    """Modelin analiz edemediği haber için kaynağın özeti ve resmi CVE kaydından kart verisi.
+
+    Analizin başarısız olması haberin önemsiz olduğunu göstermez; bu yüzden haber
+    ek listeye değil ana bölüme girer.
+    """
+    surumler = " ".join(s.strip() for s in cve_baglami.splitlines() if s.startswith("  "))
+    return {
+        "analizsiz": True,
+        "severite": _cvss_severite(cveler, puanlar),
+        "ozet": textwrap.shorten(article.get("rss_metni") or "—", 500, placeholder=" …"),
+        "etkilenen_surumler": textwrap.shorten(surumler, 400, placeholder=" …"),
+    }
+
+
 def _onem(analiz: dict | None, cveler: list[str], puanlar: dict[str, float]) -> tuple[str, tuple[str, str]]:
     """Tablodaki (önem, (zemin, yazı)): acil CVE > analizin severitesi > CVSS aralığı."""
     if kritik_cveler(cveler, puanlar):
         return "⚠️ Acil", ACIL_RENK
-    puan = max((puanlar[c] for c in cveler if c in puanlar), default=None)
-    if analiz:
-        severite = analiz.get("severite", "DÜŞÜK")
-    elif puan is None:
-        return "Puan yok", ("#eceef3", "#565d73")
-    else:
-        severite = "YÜKSEK" if puan >= 7 else "ORTA" if puan >= 4 else "DÜŞÜK"
+    severite = analiz.get("severite", "DÜŞÜK") if analiz else _cvss_severite(cveler, puanlar)
     return html.escape(severite.capitalize()), SEVERITE_RENK.get(severite, SEVERITE_RENK["DÜŞÜK"])
 
 
@@ -2293,12 +2332,16 @@ def render_briefing_block(article: dict, analiz: dict, img_cid: str | None,
         etiket = f"⚠️ ACİL · CVSS {puanlar[acil[0]]:.1f}"
 
     oneri = f"<br>{alan('oneri')}" if analiz.get("oneri") else ""
+    aksiyon = f"<b>🛡️ Aksiyon: {alan('aksiyon', 'Güncellemeleri takip et.')}</b>{oneri}"
+    analizsiz = analiz.get("analizsiz")
+    if analizsiz:
+        aksiyon = "Bu haber otomatik analiz edilemedi. Özet kaynaktan alındı."
 
     satirlar = "".join((
         _satir("🔴 Etkilenen Sürümler", alan("etkilenen_surumler")),
-        _satir("🟢 Yamalı Sürümler", f"<b>{alan('yamali_surumler')}</b>"),
+        "" if analizsiz else _satir("🟢 Yamalı Sürümler", f"<b>{alan('yamali_surumler')}</b>"),
         _cve_satiri(cveler, puanlar),
-        _satir("🎯 Etkilenen", alan("etkilenen_kapsam")),
+        "" if analizsiz else _satir("🎯 Etkilenen", alan("etkilenen_kapsam")),
         _satir("💾 Eşleşen Ürün", html.escape(str(article.get("matched_product", "—")))),
         _satir("📅 Haber Tarihi", html.escape(_haber_tarihi(article))),
     ))
@@ -2308,7 +2351,7 @@ def render_briefing_block(article: dict, analiz: dict, img_cid: str | None,
 <tr><td class="e" bgcolor="{zemin}" style="color:{yazi}">{etiket}</td></tr>
 <tr><td class="b" bgcolor="#0f1224"><h3 style="color:#ffffff">{baslik}</h3>{gorsel}</td></tr>
 <tr><td class="g"><p>{ozet}</p>
-<p class="a"><b>🛡️ Aksiyon: {alan('aksiyon', 'Güncellemeleri takip et.')}</b>{oneri}</p>
+<p class="a">{aksiyon}</p>
 <table class="s" width="100%" cellpadding="4" cellspacing="0">{satirlar}</table>
 <a class="h" href="{html.escape(article.get('link', '#'))}" style="background:#0f1224;color:#ffffff">Habere git →</a></td></tr></table>"""
 
@@ -2317,7 +2360,7 @@ def render_briefing_block(article: dict, analiz: dict, img_cid: str | None,
 # Eskiden bu sıralamayı modele yaptırıyorduk ("hepsini YÜKSEK'ten DÜŞÜK'e
 # sırala"); haber başına analizde model diğer haberleri görmediği için
 # sıralama artık kodun işi (ve deterministik).
-_SEVERITE_SIRASI = {"YÜKSEK": 0, "ORTA": 1, "DÜŞÜK": 2}
+_SEVERITE_SIRASI = {"YÜKSEK": 0, "ORTA": 1, "PUAN YOK": 1, "DÜŞÜK": 2}
 
 
 def build_overflow_html(overflow_articles: list[dict],
@@ -2622,6 +2665,14 @@ def main() -> None:
         # ve CVSS puanlarını topla. Limit üstü haberler de dahil: CVE'leri listelenir
         cve_baglamlari, makale_cve_listesi, puanlar = fetch_cve_context(matched, bodies)
 
+        def cveleri(article: dict) -> list[str]:
+            return makale_cve_listesi.get(article.get("link", ""), [])
+
+        # CVSS puanı ancak şimdi biliniyor: acil haber analiz sınırının dışında kalamaz
+        matched.sort(key=lambda a: not kritik_cveler(cveleri(a), puanlar))
+        sinir = max(MAX_GEMINI_ARTICLES, sum(bool(kritik_cveler(cveleri(a), puanlar)) for a in matched))
+        top_matches, overflow_matches = matched[:sinir], matched[sinir:]
+
         # Görsel adayları: RSS'ten gelen veya makale sayfasının og:image'i
         image_tasks = []
         for i, a in enumerate(top_matches):
@@ -2653,10 +2704,10 @@ def main() -> None:
 
         log.info("Analysis complete: %d/%d articles analyzed", len(analizler), len(top_matches))
 
-        # Analiz edilemeyen makaleler kaybolmaz — taşma tablosuna düşerler
-        basarisiz = [a for i, a in enumerate(top_matches) if i not in analizler]
-        if basarisiz:
-            overflow_matches = basarisiz + overflow_matches
+        # Analiz edilemeyen haber de ana bölümde yer alır
+        for i, a in enumerate(top_matches):
+            if i not in analizler:
+                analizler[i] = analizsiz_haber(a, cveleri(a), puanlar, cve_baglamlari.get(a.get("link", ""), ""))
 
         # Ürünle ilgisiz bulunan makaleler ATILMAZ — taşma tablosuna düşürülür
         # ("hiçbir istihbarat kaybolmaz" ilkesiyle tutarlı)
@@ -2665,7 +2716,7 @@ def main() -> None:
             analizler, top_matches, overflow_matches)
 
         def haber_cveleri(index: int) -> list[str]:
-            return makale_cve_listesi.get(top_matches[index].get("link", ""), [])
+            return cveleri(top_matches[index])
 
         acil_haberler = {i for i in analizler if kritik_cveler(haber_cveleri(i), puanlar)}
 
@@ -2722,11 +2773,11 @@ def main() -> None:
             for index, analiz in sirali
         )
 
-        # Tablo: brifingdeki haberler + analiz edilemeyip CVE içerenler (ilgisizler hariç)
+        # Tablo: brifingdeki haberler + sınır dışında kalıp CVE içerenler (ilgisizler hariç)
         tablo_haberleri = [(top_matches[i], a) for i, a in sirali] + [
-            (a, None) for a in analizsiz if makale_cve_listesi.get(a.get("link", ""))]
+            (a, None) for a in analizsiz if cveleri(a)]
         acil = kritik_cveler(
-            list({c for a, _ in tablo_haberleri for c in makale_cve_listesi.get(a.get("link", ""), [])}),
+            list({c for a, _ in tablo_haberleri for c in cveleri(a)}),
             puanlar)
         full_content = (
             build_tablo_html(tablo_haberleri, makale_cve_listesi, puanlar)
@@ -2741,8 +2792,7 @@ def main() -> None:
             _write_dry_run_preview(email_body)
         else:
             send_email(
-                subject=(f"⚠️ {len(acil)} acil CVE — CTI Tehdit Brifingi — {today}" if acil
-                         else f"🛡️ CTI Tehdit Brifingi — {today}"),
+                subject=f"🛡️ CTI Tehdit Brifingi — {today}",
                 html_body=email_body,
                 images=final_images
             )
