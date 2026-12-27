@@ -50,7 +50,7 @@ ORNEKLER = [
 
 def ornek_analizler(articles, *_):
     analiz_by_baslik = {b: a for b, _, a in ORNEKLER}
-    return {i: analiz_by_baslik[m["title"]] for i, m in enumerate(articles) if analiz_by_baslik[m["title"]]}
+    return {i: analiz_by_baslik[m["title"]] for i, m in enumerate(articles) if analiz_by_baslik.get(m["title"])}
 
 
 class _Yanit:
@@ -61,7 +61,9 @@ class _Yanit:
 
     def json(self):
         metrics = [{"cvssV3_1": {"baseScore": self._puan}}] if self._puan is not None else []
-        return {"containers": {"cna": {"metrics": metrics}}}
+        surum = {"version": "17.9.1", "lessThan": "17.9.5", "status": "affected"}
+        return {"containers": {"cna": {"metrics": metrics, "affected": [
+            {"vendor": "Örnek", "product": "Ürün", "versions": [surum]}]}}}
 
 
 def brifing_uret(ornekler=ORNEKLER) -> dict:

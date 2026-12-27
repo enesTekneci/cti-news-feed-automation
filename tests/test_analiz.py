@@ -20,7 +20,7 @@ class ApiHatasi(Exception):
         self.code = code
 
 
-def calistir(davranis):
+def calistir(davranis, makaleler=MAKALELER):
     """davranis(model, prompt) -> istisna | None. (sonuçlar, çağrılar) döner."""
     cagrilar = []
 
@@ -32,7 +32,7 @@ def calistir(davranis):
         return SimpleNamespace(text=json.dumps({"baslik": " iki \n boşluk "}))
 
     cti.genai.Client = lambda **_: SimpleNamespace(models=SimpleNamespace(generate_content=generate_content))
-    return cti.analyze_articles(MAKALELER, {}), cagrilar
+    return cti.analyze_articles(makaleler, {}), cagrilar
 
 
 sonuc, _ = calistir(lambda m, p: None)
@@ -51,5 +51,17 @@ except RuntimeError:
 
 sonuc, _ = calistir(lambda m, p: ApiHatasi(429, "RESOURCE_EXHAUSTED") if m in cti.ANALYSIS_MODELS else None)
 kontrol("birincil kota dolunca yedek modeller devralır", set(sonuc) == {0, 1, 2, 3})
+
+# 2026-12-27: tek haberin üç denemesi de aynı yoğun modele gitti, haber analizsiz kaldı
+YOGUN = ApiHatasi(503, "UNAVAILABLE")
+hatalar = [YOGUN, YOGUN]
+sonuc, cagrilar = calistir(lambda m, p: hatalar.pop() if hatalar else None, MAKALELER[:1])
+kontrol("yoğun modelden sonra haber başka modelle analiz edilir",
+        set(sonuc) == {0} and len({m for m, _ in cagrilar}) == 3, str([m for m, _ in cagrilar]))
+sonuc, cagrilar = calistir(lambda m, p: YOGUN if m in cti.ANALYSIS_MODELS else None)
+kontrol("birincil modellerin hepsi yoğunsa yedek modeller devralır", set(sonuc) == {0, 1, 2, 3})
+sonuc, cagrilar = calistir(lambda m, p: YOGUN, MAKALELER[:1])
+kontrol("her yer yoğunsa deneme sayısı sınırlı kalır, model tekrarlanmaz",
+        not sonuc and len(cagrilar) == len({m for m, _ in cagrilar}) <= 2 * cti.MAX_ATTEMPTS_PER_ARTICLE)
 
 s.bitir()
