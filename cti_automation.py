@@ -125,7 +125,7 @@ ZENGIN_RSS_ESIGI    = 3_000
 GEMINI_BODY_CHARS   = 12_000
 MAX_DOWNLOAD_BYTES     = 2_000_000   # İndirme tavanı (optimizasyon öncesi)
 IMAGE_SIZE             = (1280, 400) # Maildeki HER görselin boyutu (640x200 × 2, retina)
-IMAGE_BACKGROUND       = (15, 18, 36)  # Yedek görsellerin zemin rengi
+IMAGE_BACKGROUND       = (15, 18, 36)  # Fotoğrafın yanında kalan boşluk
 IMAGE_JPEG_QUALITY     = 85
 MAX_TOTAL_IMAGE_BYTES  = 5_000_000   # Tüm görsellerin toplam tavanı
 IMAGE_FETCH_TIMEOUT    = 8
@@ -1357,6 +1357,9 @@ def match_articles(articles: list[dict]) -> list[dict]:
             active_aliases.extend(norm(a) for a in entry["aliases"])
     active_aliases.sort(key=len, reverse=True)
 
+    # Eşleştirme küçük harfle yapılır, mailde envanterdeki yazım gösterilir
+    yazim = {norm(ad): ad for ad in [*(a for e in VENDOR_ALIASES for a in e["aliases"]), *INVENTORY]}
+
     # Ürün adı → derlenmiş kelime-sınırlı desen (bkz. _product_pattern).
     # Her makalede yeniden compile etmek 160 ürün × 500 makale = 80.000
     # gereksiz compile demekti; bir kez derlenip döngü boyunca kullanılır.
@@ -1414,7 +1417,7 @@ def match_articles(articles: list[dict]) -> list[dict]:
             "link": article.get("link", ""),
             "pubDate": article.get("pubDate", ""),
             "parsed_date": article.get("parsed_date"),
-            "matched_product": matched_product,
+            "matched_product": yazim.get(matched_product, matched_product),
             # 2026-09-10: eskiden burada "content": clean_content[:500] vardı —
             # KÜÇÜK HARFE çevrilmiş (norm()) ve 500 karaktere kırpılmıştı, tek
             # tüketicisi _analiz_metni idi. Bazı kaynaklar (Cisco Talos ~27K,
@@ -1987,14 +1990,14 @@ a{color:#1d4ed8}
 .z{margin:0 0 36px;font-size:13px}
 .z td{border-top:1px solid #dde1ea;padding:11px 12px 11px 14px;color:#565d73}
 .z .o{border-top-color:#ffffff;padding:0}
-.z .o a{display:block;padding:14px 4px;font-weight:bold;text-decoration:none;white-space:nowrap}
+.z .o a{display:block;padding:14px 4px;font-weight:bold;white-space:nowrap}
 .z .u{padding:11px 14px 11px 4px}
 .z b{font-size:15px}
-.z b a{text-decoration:none}
+.z a{text-decoration:none}
 .k{margin:0 0 36px}
 .e{padding:9px 24px;font-size:13px;font-weight:bold}
 .b{padding:0}
-.b h3{margin:0;padding:22px 24px 6px;font-size:22px;line-height:1.3;letter-spacing:-0.2px}
+.b h3{margin:0;padding:20px 24px 18px;font-size:22px;line-height:1.3;letter-spacing:-0.2px}
 .b img{display:block;width:100%;height:auto}
 .g{padding:22px 24px 26px}
 .g p{margin:0 0 18px;font-size:15px}
@@ -2349,7 +2352,7 @@ def render_briefing_block(article: dict, analiz: dict, img_cid: str | None,
     return f"""<a name="{_capa(article)}"></a>
 <table class="k" role="presentation" width="100%" cellpadding="12" cellspacing="0" bgcolor="#ffffff">
 <tr><td class="e" bgcolor="{zemin}" style="color:{yazi}">{etiket}</td></tr>
-<tr><td class="b" bgcolor="#0f1224"><h3 style="color:#ffffff">{baslik}</h3>{gorsel}</td></tr>
+<tr><td class="b"><h3 style="color:#0f1224">{baslik}</h3>{gorsel}</td></tr>
 <tr><td class="g"><p>{ozet}</p>
 <p class="a">{aksiyon}</p>
 <table class="s" width="100%" cellpadding="4" cellspacing="0">{satirlar}</table>
@@ -2474,7 +2477,11 @@ def _process_image_indir(url: str, full_url: str) -> bytes | None:
             olcek = min(IMAGE_SIZE[0] / img.width, IMAGE_SIZE[1] / img.height, 2)
             img = img.resize((max(1, round(img.width * olcek)), max(1, round(img.height * olcek))),
                              Image.Resampling.LANCZOS)
-            tuval = Image.new('RGB', IMAGE_SIZE, IMAGE_BACKGROUND)
+            # Dört köşesi aynı renkse (logo) o renkle, değilse (fotoğraf) lacivertle doldur
+            sag, alt = img.width - 1, img.height - 1
+            koseler = [img.getpixel(k) for k in ((0, 0), (sag, 0), (0, alt), (sag, alt))]
+            duz_zemin = all(max(kanal) - min(kanal) <= 12 for kanal in zip(*koseler, strict=True))
+            tuval = Image.new('RGB', IMAGE_SIZE, koseler[0] if duz_zemin else IMAGE_BACKGROUND)
             tuval.paste(img, ((IMAGE_SIZE[0] - img.width) // 2, (IMAGE_SIZE[1] - img.height) // 2))
             img = tuval
 
@@ -2718,13 +2725,14 @@ def main() -> None:
         def haber_cveleri(index: int) -> list[str]:
             return cveleri(top_matches[index])
 
-        acil_haberler = {i for i in analizler if kritik_cveler(haber_cveleri(i), puanlar)}
+        # {indeks: en yüksek puan} — kritik_cveler yüksek puanlıyı başa koyar
+        acil_haberler = {i: puanlar[k[0]] for i in analizler if (k := kritik_cveler(haber_cveleri(i), puanlar))}
 
-        # Önce acil haberler (CVSS >= 9.0), sonra severite, eşitlikte öncelik puanı
+        # Önce acil haberler (puanı yüksek olan önce), sonra severite, eşitlikte öncelik puanı
         sirali = sorted(
             analizler.items(),
             key=lambda kv: (
-                kv[0] not in acil_haberler,
+                -acil_haberler.get(kv[0], 0),
                 _SEVERITE_SIRASI.get(kv[1].get("severite"), 3),
                 -top_matches[kv[0]].get("priority_score", 0),
             ),

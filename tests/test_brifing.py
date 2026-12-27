@@ -38,6 +38,11 @@ kontrol("ilgisiz haber yine de ek listede", "toy robot" in h)
 kontrol("tüm CVE'ler listede", all(f"CVE-2026-{n}" in h for n in (*range(3101, 3105), *range(3201, 3209))))
 kontrol("şablon yer tutucusu kalmaz", not any(p in h for p in ("{date}", "{content}", "{preheader}")))
 
+kontrol("acil haberler puana göre: 9.8, 9.1'den önce", tablo.index("(9.8)") < tablo.index("(9.1)"))
+kontrol("ürün adı envanterdeki yazımıyla", ">Fortigate</a>" in tablo and ">NGINX</a>" in tablo, tablo[-400:])
+kontrol("başlık zemini görselin rengini taklit etmez: beyaz kart, koyu yazı",
+        '<h3 style="color:#0f1224">' in h and 'class="b" bgcolor' not in h)
+
 gorseller = re.findall(r'src="cid:placeholder_([a-z]+)', h)
 kontrol("yedek görseller önem sırasıyla: Acil kırmızı, Yüksek kırmızı, Düşük yeşil",
         gorseller == ["high", "high", "high", "low"], str(gorseller))

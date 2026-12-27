@@ -55,18 +55,21 @@ for ad, (sol, ust, sag, alt) in kutular.items():
             str((sol, ust, sag, alt)))
 
 
-def haber_gorseli(genislik, yukseklik, mod="RGB"):
-    """Sol kenarı kırmızı, sağ kenarı mavi bir haber görselini process_image'dan geçir."""
+def haber_gorseli(genislik, yukseklik, mod="RGB", logo=False):
+    """`logo`: beyaz zeminde ortada mavi kare. Değilse sol kenarı kırmızı, sağ kenarı mavi bir haber görselini process_image'dan geçir."""
     img = cti.Image.new(mod, (genislik, yukseklik), "white")
     kenar = max(genislik // 8, 1)
-    img.paste("red", (0, 0, kenar, yukseklik))
-    img.paste("blue", (genislik - kenar, 0, genislik, yukseklik))
+    if logo:
+        img.paste("blue", (genislik // 3, yukseklik // 3, genislik * 2 // 3, yukseklik * 2 // 3))
+    else:
+        img.paste("red", (0, 0, kenar, yukseklik))
+        img.paste("blue", (genislik - kenar, 0, genislik, yukseklik))
     out = BytesIO()
     img.save(out, "PNG")
     asil = cti._guvenli_indir
     cti._guvenli_indir = lambda *a: (SimpleNamespace(headers={}), out.getvalue())
     try:
-        return cti.Image.open(BytesIO(cti.process_image(f"https://ornek.test/{genislik}x{yukseklik}{mod}", "")))
+        return cti.Image.open(BytesIO(cti.process_image(f"https://ornek.test/{genislik}x{yukseklik}{mod}{logo}", "")))
     finally:
         cti._guvenli_indir = asil
 
@@ -78,5 +81,10 @@ for g, y, mod in ((1200, 630, "RGB"), (400, 1200, "RGB"), (3000, 200, "RGB"), (1
     kontrol(f"haber görseli kırpılmaz: {g}x{y}",
             any(r > 200 and gr < 60 and b < 60 for r, gr, b in orta)
             and any(b > 200 and r < 60 and gr < 60 for r, gr, b in orta))
+
+kose = haber_gorseli(400, 400, logo=True).getpixel((5, 5))
+kontrol("düz zeminli logonun yanı kendi rengiyle dolar", min(kose) > 245, str(kose))
+kose = haber_gorseli(400, 400).getpixel((5, 5))
+kontrol("kenarları farklı renkte fotoğrafın yanı lacivert kalır", max(kose) < 50, str(kose))
 
 s.bitir()
